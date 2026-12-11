@@ -23,6 +23,23 @@ ui_print "joan-volte uninstall: removing ImsService"
 # user believing they rolled back.
 MP_RESULT=""
 MP_OWNED=0
+# The active A/B slot suffix; see scripts/update-binary for why.
+slot_suffix() {
+  ss=$(getprop ro.boot.slot_suffix 2>/dev/null)
+  if [ -z "$ss" ]; then
+    ss=$(tr ' ' '\n' < "${CMDLINE:-/proc/cmdline}" 2>/dev/null \
+      | sed -n 's/^androidboot\.slot_suffix=//p' | head -1)
+  fi
+  if [ -z "$ss" ]; then
+    ss=$(tr ' ' '\n' < "${CMDLINE:-/proc/cmdline}" 2>/dev/null \
+      | sed -n 's/^androidboot\.slot=//p' | head -1)
+    [ -n "$ss" ] && ss="_$ss"
+  fi
+  case "$ss" in
+    _a|_b) echo "$ss" ;;
+  esac
+}
+SLOT=$(slot_suffix)
 mount_rw() {
   name="$1"
   mp="$2"
@@ -33,7 +50,8 @@ mount_rw() {
     MP_OWNED=1
     return 0
   fi
-  for dev in /dev/block/mapper/$name /dev/block/by-name/$name; do
+  for dev in /dev/block/mapper/$name /dev/block/by-name/$name \
+               ${SLOT:+/dev/block/by-name/$name$SLOT}; do
     [ -b "$dev" ] || continue
     real=$(readlink -f "$dev" 2>/dev/null)
     [ -n "$real" ] || real="$dev"

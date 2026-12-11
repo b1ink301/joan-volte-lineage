@@ -361,6 +361,35 @@ fail() {
 # Sets MP_RESULT (where it ended up mounted, empty if skipped) and
 # MP_OWNED (1 if we mounted it and must unmount it). Returns 1 only when
 # an optional partition was skipped.
+# The active A/B slot suffix ("_a" / "_b"), or empty on a device with
+# no slots.
+#
+# joan's partitions are logical, so /dev/block/mapper/system is the
+# active slot already and the suffix never mattered. An A/B device with
+# static partitions has no mapper node and no unsuffixed by-name entry:
+# the LG V50 (flashlmdd) exposes only by-name/system_a and system_b, and
+# the lookup below found neither and reported "cannot mount system".
+#
+# The property first; the kernel cmdline second, because a recovery is
+# entitled not to publish the property. androidboot.slot is the older
+# spelling and carries no underscore.
+slot_suffix() {
+  ss=$(getprop ro.boot.slot_suffix 2>/dev/null)
+  if [ -z "$ss" ]; then
+    ss=$(tr ' ' '\n' < "${CMDLINE:-/proc/cmdline}" 2>/dev/null \
+      | sed -n 's/^androidboot\.slot_suffix=//p' | head -1)
+  fi
+  if [ -z "$ss" ]; then
+    ss=$(tr ' ' '\n' < "${CMDLINE:-/proc/cmdline}" 2>/dev/null \
+      | sed -n 's/^androidboot\.slot=//p' | head -1)
+    [ -n "$ss" ] && ss="_$ss"
+  fi
+  case "$ss" in
+    _a|_b) echo "$ss" ;;
+  esac
+}
+SLOT=$(slot_suffix)
+
 mount_part() {
   name="$1"
   mp="$2"
@@ -373,7 +402,8 @@ mount_part() {
     MP_OWNED=1
   else
     found=0
-    for dev in /dev/block/mapper/$name /dev/block/by-name/$name; do
+    for dev in /dev/block/mapper/$name /dev/block/by-name/$name \
+               ${SLOT:+/dev/block/by-name/$name$SLOT}; do
       [ -b "$dev" ] || continue
       found=1
       real=$(readlink -f "$dev" 2>/dev/null)

@@ -221,6 +221,26 @@ PYTAIL
 check "$([ "$tail_ok" = "yes" ] && echo 0 || echo 1)" \
       "and disarmed once everything needed to boot is on disk"
 
+# --- A/B slot suffix -----------------------------------------------------
+# A static-partition A/B device (LG V50, flashlmdd) has only
+# by-name/system_a and system_b; without the suffix the installer found
+# no system at all. getprop does not exist on the host, so these cases
+# exercise the kernel-cmdline fallback, which is also the path a recovery
+# that publishes no property takes.
+for f in scripts/update-binary scripts/update-binary-cleanup; do
+  sed -n '/^slot_suffix() {/,/^}/p' "$f" > "$WORK/slot.sh"
+  grep -q '^slot_suffix()' "$WORK/slot.sh" || { echo "  FAIL: slot_suffix not found in $f"; exit 1; }
+  slot_case() {
+    printf '%s\n' "$1" > "$WORK/cmdline"
+    ( getprop() { return 1; }; CMDLINE="$WORK/cmdline"; . "$WORK/slot.sh"; slot_suffix )
+  }
+  [ "$(slot_case 'console=tty0 androidboot.slot_suffix=_b quiet')" = "_b" ]; check $? "$f: slot suffix read from the cmdline"
+  [ "$(slot_case 'androidboot.slot=a androidboot.x=1')" = "_a" ]; check $? "$f: bare androidboot.slot gains its underscore"
+  [ -z "$(slot_case 'console=tty0 quiet')" ]; check $? "$f: no slot on a device without slots"
+  [ -z "$(slot_case 'androidboot.slot_suffix=_../x')" ]; check $? "$f: a suffix that is not _a or _b is ignored"
+  grep -q 'by-name/\$name\$SLOT' "$f"; check $? "$f: the suffixed by-name node is tried"
+done
+
 if [ "$fail" -ne 0 ]; then
   echo "installer tests: FAIL $fail"; exit 1
 fi
