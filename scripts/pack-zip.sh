@@ -27,7 +27,11 @@ mkdir -p "$OBJ" "$DEX"
 # from dex so they never ship (the device framework provides the real
 # classes). Compiling only src/ against android.jar fails: ImsService is
 # hidden from the public SDK.
-javac -classpath "$SDK/platforms/android-36/android.jar" \
+# --release pins the class-file version. Without it javac emits whatever
+# the host JDK defaults to, and d8 refuses anything newer than it knows:
+# JDK 25 writes major version 69 and build-tools 36 stops at
+# "Unsupported class file major version 69".
+javac --release 17 -classpath "$SDK/platforms/android-36/android.jar" \
     -d "$OBJ" $(find ims-service/stubs ims-service/src -name '*.java')
 if [ "$(find "$OBJ/org" -name '*.class' | wc -l)" -eq 0 ]; then
     echo "javac produced no org.joan.ims classes"; exit 1;
@@ -50,9 +54,10 @@ signed = os.path.join(base, 'joan-ims.apk')
 
 subprocess.run([os.path.join(bt, 'aapt2'), 'link',
                 '-o', unsigned,
-                '-I', os.path.join(os.path.expanduser('~'),
-                                   'Android/Sdk/platforms/android-36',
-                                   'android.jar'),
+                '-I', os.path.join(os.environ.get('ANDROID_SDK') or
+                                   os.path.join(os.path.expanduser('~'),
+                                                'Android/Sdk'),
+                                   'platforms/android-36', 'android.jar'),
                 '--manifest', manifest,
                 '-A', os.path.join(root, 'ims-service', 'assets')],
                check=True, env={**os.environ})
@@ -79,6 +84,8 @@ with zipfile.ZipFile(unsigned, 'a', zipfile.ZIP_DEFLATED) as z:
 
 ks = os.path.join(root, 'ims-service', 'build', 'keystore', 'joan-dev.jks')
 if not os.path.exists(ks):
+    # A fresh clone has no build/keystore, and keytool will not create it.
+    os.makedirs(os.path.dirname(ks), exist_ok=True)
     subprocess.run(['keytool', '-genkeypair', '-keystore', ks,
                     '-alias', 'joan', '-keyalg', 'RSA', '-keysize', '2048',
                     '-validity', '10950', '-storepass', 'joanims',
@@ -106,7 +113,7 @@ if [ -d rro ]; then
     "$BT/apksigner" sign --ks ims-service/build/keystore/joan-dev.jks \
         --ks-pass pass:joanims --key-pass pass:joanims \
         --out rro/build/joan-ims-rro.apk rro/build/joan-ims-rro-unsigned.apk
-    echo "   rro: $(stat -c%s rro/build/joan-ims-rro.apk) bytes"
+    echo "   rro: $(wc -c < rro/build/joan-ims-rro.apk | tr -d " ") bytes"
 fi
 
 echo "== 3b. framework rro build (config_device_volte_available)"
@@ -126,11 +133,11 @@ if [ -d rro-fw ]; then
         --ks-pass pass:joanims --key-pass pass:joanims \
         --out rro-fw/build/joan-fw-volte.apk \
         rro-fw/build/joan-fw-volte-unsigned.apk
-    echo "   rro-fw: $(stat -c%s rro-fw/build/joan-fw-volte.apk) bytes"
+    echo "   rro-fw: $(wc -c < rro-fw/build/joan-fw-volte.apk | tr -d " ") bytes"
 fi
 
 echo "== 4. assemble recovery zip"
-INSTALLED_SIZE=$(stat -c%s ims-service/build/joan-ims.apk)
+INSTALLED_SIZE=$(wc -c < ims-service/build/joan-ims.apk | tr -d " ")
 [ "$INSTALLED_SIZE" -gt 5000 ] || { echo "apk too small"; exit 1; }
 mkdir -p out
 python3 - "$ROOT" <<'PYEOF2'
