@@ -114,6 +114,14 @@ final class JoanSipRedact {
      * across a fold would otherwise survive. A continuation line inherits
      * the decision made for the header that started it.
      */
+    /**
+     * A Content-Type (or its compact form, {@code c}) announcing an SMS
+     * relay-layer body, in either the 3GPP or the 3GPP2 format.
+     */
+    private static final Pattern SMS_BODY = Pattern.compile(
+            "^(?:content-type|c)\\s*:.*application/vnd\\.3gpp2?\\.sms",
+            Pattern.CASE_INSENSITIVE);
+
     static String redact(String message) {
         if (message == null || message.isEmpty()) {
             return message;
@@ -121,6 +129,7 @@ final class JoanSipRedact {
         StringBuilder out = new StringBuilder(message.length());
         boolean inAuth = false;
         boolean inBody = false;
+        boolean smsBody = false;
         int i = 0;
         int n = message.length();
         while (i < n) {
@@ -143,7 +152,21 @@ final class JoanSipRedact {
                 inBody = true;
                 inAuth = false;
                 out.append(line);
+                if (smsBody) {
+                    // The one body that is rewritten. An SMS relay unit
+                    // is the text of somebody's message and the number
+                    // it went to, in a file whose whole purpose is to be
+                    // sent to another person. Its length is the only
+                    // thing about it a fault report needs, and the
+                    // Content-Length above still states it.
+                    out.append("<redacted:sms-body:").append(n - i)
+                            .append('>');
+                    break;
+                }
                 continue;
+            }
+            if (SMS_BODY.matcher(bare).find()) {
+                smsBody = true;
             }
             boolean continuation = bare.charAt(0) == ' ' || bare.charAt(0) == '\t';
             if (!continuation) {

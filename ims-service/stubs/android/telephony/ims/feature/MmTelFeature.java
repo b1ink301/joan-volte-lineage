@@ -83,6 +83,10 @@ public abstract class MmTelFeature extends ImsFeature {
 
     public final void notifyIncomingCall(ImsCallSessionImplBase c, Bundle extras) {}
 
+    public android.telephony.ims.stub.ImsSmsImplBase getSmsImplementation() {
+        return new android.telephony.ims.stub.ImsSmsImplBase();
+    }
+
     public MmTelFeature() {}
 
     public MmTelFeature(Executor executor) { super(); }

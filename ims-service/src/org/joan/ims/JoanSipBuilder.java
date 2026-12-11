@@ -944,6 +944,43 @@ final class JoanSipBuilder {
         return sRegContactTags;
     }
 
+    /** The feature tag that asks the network to deliver SMS over IMS. */
+    static final String REG_SMSIP_TAG = ";+g.3gpp.smsip";
+
+    private static volatile boolean sRegSmsIp;
+
+    /**
+     * Whether the REGISTER Contact advertises {@code +g.3gpp.smsip}
+     * (TS 24.341 5.3.2.2).
+     *
+     * <p>Off unless something turns it on, and that default is the
+     * safety of the whole feature. The tag is not a capability note: it
+     * is the instruction that moves a subscriber's texts off the
+     * signalling path that already works and onto SIP MESSAGE. Sent by a
+     * stack that cannot take the MESSAGE, it loses those texts. So it is
+     * set only together with the code that answers them, per carrier --
+     * see {@link JoanSms#policy}.
+     *
+     * <p>It takes effect at the next REGISTER; a binding already in
+     * place keeps whatever it was registered with.
+     */
+    static void setRegisterSmsIp(boolean on) {
+        sRegSmsIp = on;
+    }
+
+    static boolean registerSmsIp() {
+        return sRegSmsIp;
+    }
+
+    /**
+     * The methods we accept. MESSAGE is listed exactly when SMS over IMS
+     * is on: it was removed from this header once for being advertised
+     * with no handler behind it, and it comes back only with one.
+     */
+    static String allow() {
+        return sRegSmsIp ? ALLOW + ", MESSAGE" : ALLOW;
+    }
+
     /**
      * The header NAMES of a SIP message, in order, for the trace.
      *
@@ -1755,9 +1792,10 @@ final class JoanSipBuilder {
                 .append(imeiInstance(id.imei))
                 .append(">\"")
                 .append(sRegContactTags ? REG_CONTACT_TAGS : "")
+                .append(sRegSmsIp ? REG_SMSIP_TAG : "")
                 .append("\r\n");
         a.append("Expires: ").append(registerExpires()).append("\r\n");
-        a.append("Allow: ").append(ALLOW).append("\r\n");
+        a.append("Allow: ").append(allow()).append("\r\n");
         if (sSendUa) {
             a.append("User-Agent: ").append(userAgent()).append("\r\n");
         }
@@ -3451,7 +3489,7 @@ final class JoanSipBuilder {
             a.append("Privacy: id\r\n");
         }
         a.append("P-Access-Network-Info: ").append(pani).append("\r\n");
-        a.append("Allow: ").append(ALLOW).append("\r\n");
+        a.append("Allow: ").append(allow()).append("\r\n");
         if (sSendUa) {
             a.append("User-Agent: ").append(userAgent()).append("\r\n");
         }
@@ -3529,6 +3567,108 @@ final class JoanSipBuilder {
     }
 
     /**
+     * A MESSAGE carrying one SMS relay-layer unit, TS 24.341 5.3.1.2 and
+     * 5.3.2.4.
+     *
+     * <p>Returned as bytes, not as a String like every other builder
+     * here: the body is binary, and a String round trip through US-ASCII
+     * -- which is how the callers of those builders encode -- would turn
+     * every octet above 0x7f into a question mark.
+     *
+     * <p>Standalone, RFC 3428: it creates no dialog, so there is no
+     * Contact and each one gets a fresh Call-ID. {@code In-Reply-To}
+     * ties an RP-ACK back to the MESSAGE that delivered the text.
+     *
+     * <p>{@code Request-Disposition: no-fork} is TS 24.341's; the
+     * {@code Accept-Contact} is a preference without {@code require}, so
+     * a core that ignores it loses nothing. Neither has been checked
+     * against a live core.
+     *
+     * @param target the service centre, or the IP-SM-GW being answered
+     */
+    static byte[] buildSmsMessage(Id id, Dialog dlg, String target,
+                                  String route, String secVerify,
+                                  String pani, String inReplyTo,
+                                  byte[] body) {
+        if (id == null || id.impu == null || id.impu.isEmpty()
+                || target == null || target.isEmpty() || body == null) {
+            return null;
+        }
+        String aor = aorOf(id.impu);
+        String host = bracket(id.localIp);
+        SecureRandom rng = RNG;
+        dlg.branch = String.format("z9hG4bK%08x%08x", rng.nextInt(), rng.nextInt());
+        dlg.callId = String.format("%016x%016x", rng.nextLong(), rng.nextLong());
+        dlg.fromTag = String.format("%012x", rng.nextLong() & 0xffffffffffffL);
+        dlg.cseq = 1;
+        if (pani == null || pani.isEmpty()) {
+            pani = "3GPP-E-UTRAN-FDD";
+        }
+        StringBuilder a = new StringBuilder(1000);
+        a.append("MESSAGE ").append(target).append(" SIP/2.0\r\n");
+        a.append("Via: SIP/2.0/").append(requestViaTransport()).append(' ')
+                .append(host).append(':').append(id.viaPort)
+                .append(";branch=").append(dlg.branch).append(";rport\r\n");
+        a.append("Max-Forwards: 70\r\n");
+        if (route != null && !route.isEmpty()) {
+            a.append("Route: ").append(route).append("\r\n");
+        }
+        a.append("From: <").append(aor).append(">;tag=")
+                .append(dlg.fromTag).append("\r\n");
+        a.append("To: <").append(target).append(">\r\n");
+        a.append("Call-ID: ").append(dlg.callId).append("\r\n");
+        a.append("CSeq: 1 MESSAGE\r\n");
+        a.append("P-Preferred-Identity: <").append(aor).append(">\r\n");
+        a.append("P-Access-Network-Info: ").append(pani).append("\r\n");
+        a.append("Allow: ").append(allow()).append("\r\n");
+        if (sSendUa) {
+            a.append("User-Agent: ").append(userAgent()).append("\r\n");
+        }
+        if (secVerify != null && !secVerify.isEmpty()) {
+            a.append("Require: sec-agree\r\n");
+            a.append("Proxy-Require: sec-agree\r\n");
+            appendSecAgree(a, "Security-Verify", secVerify);
+        }
+        a.append("Request-Disposition: no-fork\r\n");
+        a.append("Accept-Contact: *;+g.3gpp.smsip\r\n");
+        if (inReplyTo != null && !inReplyTo.isEmpty()) {
+            a.append("In-Reply-To: ").append(inReplyTo).append("\r\n");
+        }
+        a.append("Content-Type: application/vnd.3gpp.sms\r\n");
+        a.append("Content-Transfer-Encoding: binary\r\n");
+        a.append("Content-Length: ").append(body.length).append("\r\n\r\n");
+        byte[] head = a.toString().getBytes(
+                java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] out = new byte[head.length + body.length];
+        System.arraycopy(head, 0, out, 0, head.length);
+        System.arraycopy(body, 0, out, head.length, body.length);
+        return out;
+    }
+
+    /**
+     * The URI inside a name-addr header value: {@code <sip:a@b>;x=y}
+     * gives {@code sip:a@b}. Returns null when there is none.
+     */
+    static String uriOf(String headerValue) {
+        if (headerValue == null) {
+            return null;
+        }
+        String v = headerValue.trim();
+        int lt = v.indexOf('<');
+        int gt = lt < 0 ? -1 : v.indexOf('>', lt);
+        if (lt >= 0 && gt > lt) {
+            v = v.substring(lt + 1, gt).trim();
+        } else {
+            int semi = v.indexOf(';');
+            if (semi >= 0) {
+                v = v.substring(0, semi).trim();
+            }
+        }
+        return v.startsWith("sip:") || v.startsWith("sips:")
+                || v.startsWith("tel:") ? v : null;
+    }
+
+    /**
      * SUBSCRIBE to the registration event package, RFC 3680.
      *
      * <p>TS 24.229 s5.1.1.3 has the UE do this for its own public
@@ -3566,7 +3706,7 @@ final class JoanSipBuilder {
                 + "Event: reg\r\n"
                 + "Accept: application/reginfo+xml\r\n"
                 + "Expires: " + expires + "\r\n"
-                + "Allow: " + ALLOW + "\r\n";
+                + "Allow: " + allow() + "\r\n";
         return inDialog("SUBSCRIBE", id, dlg, aor, route, secVerify,
                 "<" + aor + ">", null, dlg.cseq, extra);
     }
@@ -3591,7 +3731,7 @@ final class JoanSipBuilder {
                 + "Accept: application/conference-info+xml\r\n"
                 + "Supported: replaces\r\n"
                 + "Expires: " + expires + "\r\n"
-                + "Allow: " + ALLOW + "\r\n";
+                + "Allow: " + allow() + "\r\n";
         return inDialog("SUBSCRIBE", id, dlg, focusUri, route, secVerify,
                 "<" + focusUri + ">", null, dlg.cseq, extra);
     }
@@ -3620,7 +3760,7 @@ final class JoanSipBuilder {
         if (!referSub) {
             extra.append("Refer-Sub: false\r\n");
         }
-        extra.append("Allow: ").append(ALLOW).append("\r\n");
+        extra.append("Allow: ").append(allow()).append("\r\n");
         return inDialog("REFER", id, dlg, target, route, secVerify,
                 toHdr, fromHdr, dlg.cseq, extra.toString());
     }
@@ -3636,7 +3776,7 @@ final class JoanSipBuilder {
         String extra = "Contact: <sip:" + contactUser(aorOf(id.impu != null
                 && !id.impu.isEmpty() ? id.impu : id.impi))
                 + "@" + bracket(id.localIp) + ":" + id.contactPort + ">\r\n"
-                + "Allow: " + ALLOW + "\r\n";
+                + "Allow: " + allow() + "\r\n";
         return inDialog("INVITE", id, dlg, target, route, secVerify,
                 toHdr, fromHdr, dlg.cseq, extra, sdp, null);
     }

@@ -2002,7 +2002,7 @@ final class JoanAppRegister {
                     stats.received++;
                 }
                 return new String(buf, 0, in.getLength(),
-                        StandardCharsets.US_ASCII);
+                        StandardCharsets.ISO_8859_1);
             } catch (SocketTimeoutException expected) {
                 return null; // A normal poll timeout is not a socket error.
             } catch (Exception e) {

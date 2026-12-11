@@ -660,6 +660,28 @@ final class JoanDriver {
                 sCarrierSummary = cs;
                 JoanTrace.note("carrier profile " + cs);
             }
+            /* SMS over IMS: off unless this carrier has no other way
+             * to deliver a text, or a tester has asked for it with
+             *   adb shell settings put global joan_sms_over_ims 1
+             * (0 forces it off; delete the key for the carrier default).
+             * Decided here, before the REGISTER is built, because the
+             * Contact tag and the capability have to agree. */
+            int smsOverride = -1;
+            try {
+                smsOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_sms_over_ims", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            boolean sms = JoanSms.policy(mcc, mnc, smsOverride);
+            if (sms != JoanSms.enabled()
+                    || sms != JoanSipBuilder.registerSmsIp()) {
+                JoanSms.setEnabled(sms);
+                JoanSipBuilder.setRegisterSmsIp(sms);
+                JoanMmTelFeature.refreshCapabilities();
+                JoanTrace.note("sms over ims=" + (sms ? "on" : "off")
+                        + (smsOverride >= 0 ? " (override)" : ""));
+            }
             if (tags != JoanSipBuilder.registerContactTags()) {
                 JoanSipBuilder.setRegisterContactTags(tags);
                 JoanTrace.note("register contact tags="

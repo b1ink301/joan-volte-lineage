@@ -151,6 +151,34 @@ public final class TestJoanSipCapture {
         String red = JoanSipRedact.redact(lfOnly);
         gone(red, "LFONLYSECRET", "redaction works on an LF-only message");
 
+        /* An SMS relay unit is somebody's text and the number it went
+         * to. It is the one body the capture does not keep. */
+        String smsBody = "\u0001\u0007SMSBODYSECRET\u0091";
+        String sms = "MESSAGE sip:joan@example.invalid SIP/2.0\r\n"
+                + "Call-ID: keepme\r\n"
+                + "Content-Type: application/vnd.3gpp.sms\r\n"
+                + "Content-Length: " + smsBody.length() + "\r\n\r\n"
+                + smsBody;
+        String smsRed = JoanSipRedact.redact(sms);
+        gone(smsRed, "SMSBODYSECRET", "an SMS relay body is not captured");
+        check(smsRed.endsWith("\r\n\r\n<redacted:sms-body:"
+                        + smsBody.length() + ">"),
+                "its length is");
+        check(smsRed.contains("Call-ID: keepme\r\n")
+                        && smsRed.contains("Content-Length: "
+                                + smsBody.length() + "\r\n"),
+                "and the headers around it are untouched");
+        gone(JoanSipRedact.redact(sms.replace("Content-Type",
+                        "content-type").replace("3gpp.sms", "3gpp2.sms")),
+                "SMSBODYSECRET",
+                "case and the 3GPP2 type make no difference");
+        gone(JoanSipRedact.redact(sms.replace("Content-Type:", "c:")),
+                "SMSBODYSECRET", "nor does the compact header form");
+        String sdpMsg = "INVITE sip:a@b SIP/2.0\r\n"
+                + "Content-Type: application/sdp\r\n\r\nv=0\r\ns=KEEPSDP\r\n";
+        check(JoanSipRedact.redact(sdpMsg).equals(sdpMsg),
+                "any other body is still kept whole");
+
         check(JoanSipRedact.redact(null) == null, "null in, null out");
         check("".equals(JoanSipRedact.redact("")), "empty in, empty out");
 
@@ -158,6 +186,6 @@ public final class TestJoanSipCapture {
             System.out.println("sip capture redaction: FAIL " + fail);
             System.exit(1);
         }
-        System.out.println("ok   sip capture redaction + line-ending tests (37 checks)");
+        System.out.println("ok   sip capture redaction + line-ending tests (43 checks)");
     }
 }

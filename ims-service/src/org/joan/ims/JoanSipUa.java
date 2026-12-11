@@ -2949,9 +2949,13 @@ final class JoanSipUa {
             return;
         }
         if (!"INVITE".equals(method)) {
-            /* Log the method, never the message: the REGISTER Contact
-             * advertises +g.3gpp.smsip, so a core may deliver SMS here as
-             * a SIP MESSAGE and its body is the text of someone's SMS. */
+            /* Log the method, never the message: where the REGISTER
+             * Contact advertises +g.3gpp.smsip the core delivers SMS here
+             * as a SIP MESSAGE, and its body is the text of someone's SMS. */
+            if ("MESSAGE".equals(method) && JoanSms.enabled()) {
+                handleSmsMessage(rx);
+                return;
+            }
             if ("PRACK".equals(method)) {
                 /* A PRACK only acknowledges a reliable provisional, and
                  * RFC 3262 s3 wants a 200 for it. We never send a 1xx
@@ -3175,6 +3179,161 @@ final class JoanSipUa {
         }
     }
 
+    /** Inbound MESSAGE transactions already answered, for retransmits. */
+    private static final java.util.LinkedHashMap<String, Boolean> sSmsSeen =
+            new java.util.LinkedHashMap<String, Boolean>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(
+                        java.util.Map.Entry<String, Boolean> e) {
+                    return size() > 32;
+                }
+            };
+
+    /**
+     * A MESSAGE from the network: a text for us, a status report, or the
+     * RP-ACK / RP-ERROR that settles a text we sent (TS 24.341 5.3.1.3,
+     * 5.3.2.3).
+     *
+     * <p>The 200 goes out before the platform has seen the text. That is
+     * the specified order, not a shortcut: the SIP transaction only says
+     * the MESSAGE arrived, and whether the text was stored is reported
+     * separately by the RP-ACK we send once it has been.
+     *
+     * <p>A retransmission is answered again and delivered once. Over UDP
+     * the network repeats the request until it sees our 200, and handing
+     * each copy to the platform would show the user the same text several
+     * times.
+     */
+    private static void handleSmsMessage(String rx) {
+        String cid = JoanSipBuilder.header(rx, "Call-ID");
+        int cseq = JoanSipBuilder.cseqForMethod(rx, "MESSAGE");
+        String ct = JoanSipBuilder.header(rx, "Content-Type");
+        if (ct == null || !ct.trim().toLowerCase(java.util.Locale.ROOT)
+                .startsWith(JoanSms.CONTENT_TYPE)) {
+            /* Page-mode chat, or the 3GPP2 format: say what we do take. */
+            JoanTrace.note("sms rx unsupported content type; 415");
+            try {
+                sendReply(buildResponse(rx, 415, "Unsupported Media Type",
+                        sId, "sms", null, "Accept: " + JoanSms.CONTENT_TYPE)
+                        .getBytes(StandardCharsets.US_ASCII));
+            } catch (Exception ignored) {
+                // the sender retransmits
+            }
+            return;
+        }
+        String text = JoanSipBuilder.bodyOf(rx);
+        String clen = JoanSipBuilder.header(rx, "Content-Length");
+        if (clen != null) {
+            try {
+                int n = Integer.parseInt(clen.trim());
+                if (n >= 0 && n < text.length()) {
+                    text = text.substring(0, n);
+                }
+            } catch (NumberFormatException ignored) {
+                // take the whole remainder, as a datagram delivers it
+            }
+        }
+        byte[] body = text.getBytes(StandardCharsets.ISO_8859_1);
+        boolean decodable = JoanSmsRp.decode(body) != null;
+        String key = cid + "#" + cseq;
+        boolean repeat;
+        synchronized (sSmsSeen) {
+            repeat = sSmsSeen.containsKey(key);
+            if (!repeat && decodable) {
+                sSmsSeen.put(key, Boolean.TRUE);
+            }
+        }
+        try {
+            sendReply(buildResponse(rx, decodable ? 200 : 400,
+                    decodable ? "OK" : "Bad Request", sId, "sms", null)
+                    .getBytes(StandardCharsets.US_ASCII));
+        } catch (Exception e) {
+            /* Unanswered, the network sends it again; delivering now
+             * would deliver twice. Forget it and take the repeat. */
+            synchronized (sSmsSeen) {
+                sSmsSeen.remove(key);
+            }
+            JoanTrace.note("sms rx reply " + e.getClass().getSimpleName());
+            return;
+        }
+        if (!decodable) {
+            JoanTrace.note("sms rx undecodable len=" + body.length + "; 400");
+            return;
+        }
+        if (repeat) {
+            JoanTrace.note("sms rx retransmit; 200 resent");
+            return;
+        }
+        /* TS 24.341 5.3.2.4: the RP-ACK goes to the IP-SM-GW named in the
+         * P-Asserted-Identity of this request. From is the fallback for a
+         * core that asserts nothing. */
+        String reply = JoanSipBuilder.uriOf(
+                JoanSipBuilder.header(rx, "P-Asserted-Identity"));
+        if (reply == null) {
+            reply = JoanSipBuilder.uriOf(JoanSipBuilder.header(rx, "From"));
+        }
+        JoanSms.onMessage(body, reply, cid);
+    }
+
+    /**
+     * Send one standalone MESSAGE with a relay-layer body and wait for
+     * its final response.
+     *
+     * <p>Over UDP the request is repeated on RFC 3261's Timer E schedule
+     * until something answers; over a stream it is sent once, because a
+     * second copy there is a second request.
+     *
+     * @return the final status, 0 when nothing answered, -1 when there
+     *         is no registration to send on
+     */
+    static int sendSms(String target, byte[] body, String inReplyTo) {
+        if (!sReg || sId == null || sPublicId == null
+                || sPublicId.isEmpty()) {
+            return -1;
+        }
+        JoanSipBuilder.Id id = idSnapshot();
+        JoanSipBuilder.Dialog dlg = new JoanSipBuilder.Dialog();
+        byte[] pkt = JoanSipBuilder.buildSmsMessage(id, dlg, target,
+                sServiceRoute, sSecVerify, sPani, inReplyTo, body);
+        if (pkt == null) {
+            return -1;
+        }
+        NonInviteWait w = new NonInviteWait(dlg.callId, dlg.cseq, "MESSAGE",
+                dlg.branch, null, dlg.fromTag, "");
+        String key = w.callId + "#MESSAGE#" + w.cseq;
+        sNonInviteWaits.put(key, w);
+        try {
+            Socket tcp = sTcpClient;
+            boolean stream = (sReplyTcp && sTcpPeer != null)
+                    || (tcp != null && !tcp.isClosed());
+            for (int i = 0; i < sSmsWaitsMs.length; i++) {
+                if (i == 0 || !stream) {
+                    sendReply(pkt);
+                }
+                String rx = waitNonInviteFinal(w, sSmsWaitsMs[i]);
+                if (rx != null) {
+                    JoanSipBuilder.Reply p = JoanSipBuilder.parseReply(rx);
+                    return p == null ? 0 : p.status;
+                }
+            }
+            return 0;
+        } catch (Exception e) {
+            JoanTrace.note("sms send " + e.getClass().getSimpleName());
+            return 0;
+        } finally {
+            sNonInviteWaits.remove(key, w);
+        }
+    }
+
+    /** Timer E intervals for a MESSAGE; shortened by the offline tests. */
+    static volatile int[] sSmsWaitsMs = {500, 1000, 2000, 4000, 4000, 4000};
+
+    /** The home domain of the current registration, or null. */
+    static String homeRealm() {
+        JoanSipBuilder.Id id = sId;
+        return id == null ? null : id.realm;
+    }
+
     private static boolean referWaitNeeded(String method) {
         return "REFER".equals(method) || "SUBSCRIBE".equals(method);
     }
@@ -3328,7 +3487,7 @@ final class JoanSipUa {
                 sReplyTcp = false;
                 return null;
             }
-            sTcpAcc.append(new String(buf, 0, n, StandardCharsets.US_ASCII));
+            sTcpAcc.append(new String(buf, 0, n, StandardCharsets.ISO_8859_1));
             return JoanSipBuilder.extractOne(sTcpAcc);
         } catch (Exception e) {
             JoanTrace.note("tcp read " + e.getClass().getSimpleName());
@@ -3528,7 +3687,7 @@ final class JoanSipUa {
             if (n <= 0) {
                 return null;
             }
-            sTcpClientAcc.append(new String(buf, 0, n, StandardCharsets.US_ASCII));
+            sTcpClientAcc.append(new String(buf, 0, n, StandardCharsets.ISO_8859_1));
             return JoanSipBuilder.extractOne(sTcpClientAcc);
         } catch (SocketTimeoutException e) {
             return null;

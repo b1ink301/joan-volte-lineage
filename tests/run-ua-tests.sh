@@ -12,7 +12,8 @@ javac -cp "$SDK" -d "$OUT" \
  "$SRC/JoanAppRegister.java" "$SRC/JoanAka.java" "$SRC/JoanEfDir.java" "$SRC/JoanIsim.java" \
  "$SRC/JoanImsDiscovery.java" "$SRC/JoanAccessInfo.java" \
  "$SRC/JoanSipCapture.java" "$SRC/JoanSipRedact.java" \
- "$SRC/JoanCarrierProfile.java" "$SRC/JoanXfrmStats.java" tests/ua/org/joan/ims/*.java
+ "$SRC/JoanCarrierProfile.java" "$SRC/JoanXfrmStats.java" \
+ "$SRC/JoanSms.java" "$SRC/JoanSmsRp.java" tests/ua/org/joan/ims/*.java
 # Exercise the real sender, including Os.write's accepted-peer branch, on
 # memory-only sinks. Compile platform doubles AFTER the production classes,
 # and give them to this one test process only (never the APK or other suites).
@@ -24,6 +25,7 @@ java -cp "$OUT:$SDK" org.joan.ims.TestJoanUa
 java -cp "$OUT:$SDK" org.joan.ims.TestJoanXfrmStats
 java -cp "$OUT:$SDK" org.joan.ims.TestJoanMerge
 java -cp "$OUT:$SDK" org.joan.ims.TestJoanFreshPass
+java -cp "$OUT:$SDK" org.joan.ims.TestJoanSms
 # The registration suite has its own runner because it compiles a different
 # file set. Call it from here so it cannot silently stop running: it was
 # reachable only by hand, and checks added to it passed unnoticed because

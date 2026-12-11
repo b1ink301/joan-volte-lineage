@@ -2257,11 +2257,27 @@ public final class TestJoanSip {
                 "ims.example", "2600::5", 5000, 5001, "123456789012345");
         String reg = JoanSipBuilder.buildRegister(id, txn, 1, null, null);
         /* +g.3gpp.smsip tells the core to deliver SMS as a SIP MESSAGE.
-         * handleInbound has no MESSAGE case, so those would be dropped. */
+         * It must appear only together with the handler that takes them,
+         * and that is off unless a carrier turns it on. */
         check(!reg.contains("smsip"),
-                "REGISTER does not claim SMS over IP");
+                "REGISTER does not claim SMS over IP by default");
         check(!reg.contains("MESSAGE"),
-                "REGISTER does not allow MESSAGE");
+                "REGISTER does not allow MESSAGE by default");
+        JoanSipBuilder.setRegisterSmsIp(true);
+        String regSms = JoanSipBuilder.buildRegister(id, txn, 1, null, null);
+        JoanSipBuilder.setRegisterSmsIp(false);
+        String contact = JoanSipBuilder.header(regSms, "Contact");
+        check(contact != null && contact.endsWith(";+g.3gpp.smsip")
+                        && contact.contains("+sip.instance=")
+                        && contact.contains("icsi.mmtel"),
+                "switched on, the Contact gains +g.3gpp.smsip and keeps "
+                        + "the tags it had");
+        check(regSms.contains("Allow: " + JoanSipBuilder.ALLOW
+                        + ", MESSAGE\r\n"),
+                "and MESSAGE joins Allow");
+        check(!JoanSipBuilder.buildRegister(id, txn, 1, null, null)
+                        .contains("smsip"),
+                "switched back off, it is gone again");
 
         JoanSipBuilder.Dialog dlg = new JoanSipBuilder.Dialog();
         String inv = JoanSipBuilder.buildInvite(id, dlg, "tel:+155****0111",

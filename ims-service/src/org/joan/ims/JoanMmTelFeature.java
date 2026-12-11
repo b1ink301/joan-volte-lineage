@@ -336,7 +336,35 @@ public class JoanMmTelFeature extends MmTelFeature {
 
     @Override
     public boolean queryCapabilityConfiguration(int capability, int radioTech) {
-        return capability == MmTelCapabilities.CAPABILITY_TYPE_VOICE;
+        return capability == MmTelCapabilities.CAPABILITY_TYPE_VOICE
+                || (capability == MmTelCapabilities.CAPABILITY_TYPE_SMS
+                        && JoanSms.enabled());
+    }
+
+    private JoanSmsImpl sms;
+
+    /**
+     * The platform asks for this once, when it binds the feature, whether
+     * or not SMS is on for the carrier. Whether it is ever used is
+     * decided by the SMS capability bit in {@link #markReady}: without
+     * that bit ImsSmsDispatcher reports itself unavailable and every
+     * text takes the path it always took.
+     */
+    @Override
+    public synchronized android.telephony.ims.stub.ImsSmsImplBase
+            getSmsImplementation() {
+        if (sms == null) {
+            sms = new JoanSmsImpl(app);
+        }
+        return sms;
+    }
+
+    /** The SMS policy changed; tell the platform what we now offer. */
+    static void refreshCapabilities() {
+        final JoanMmTelFeature f = sInstance;
+        if (f != null) {
+            f.app.getMainExecutor().execute(f::markReady);
+        }
     }
 
     @Override
@@ -443,7 +471,9 @@ public class JoanMmTelFeature extends MmTelFeature {
         }
         try {
             notifyCapabilitiesStatusChanged(new MmTelCapabilities(
-                    MmTelCapabilities.CAPABILITY_TYPE_VOICE));
+                    MmTelCapabilities.CAPABILITY_TYPE_VOICE
+                    | (JoanSms.enabled()
+                            ? MmTelCapabilities.CAPABILITY_TYPE_SMS : 0)));
         } catch (Throwable t) {
             Log.w(TAG, "cap notify failed "
                     + t.getClass().getSimpleName());
