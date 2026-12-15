@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.joan.ims"
-    android:versionCode="86"
-    android:versionName="0.4.0-alpha75-kr1">
+    android:versionCode="96"
+    android:versionName="0.4.0-alpha75-kr11">
     <!-- pm install rejects an APK with no uses-sdk ("found 0");
          the zip sideloads into priv-app, which does not check. -->
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
@@ -62,6 +62,14 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- The registration refresh has to happen on time with the screen
+         off (JoanWake). Both are protection level "normal": neither is
+         privileged, so neither belongs in permissions/org.joan.ims.xml and
+         neither can become a boot failure for want of an entry there.
+         SCHEDULE_EXACT_ALARM is deliberately NOT requested: it is not a
+         normal permission, and USE_EXACT_ALARM grants the same right. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <application
         android:name=".JoanApp"
         android:label="Joan IMS"

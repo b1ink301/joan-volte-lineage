@@ -305,6 +305,10 @@ final class JoanAppRegister {
         int tried = 0;
         boolean redirected = false;
         String last = null;
+        final Id top = id.rung == 0 ? id
+                : new Id(id.impi, id.ladder[0], id.realm, id.imei,
+                        id.ladder, 0);
+        boolean ladderSpent = id.ladder.length <= 1;
         final int pcscfCount = n.pcscfs.size();
         if (sPcscfCursorSize != pcscfCount) {
             sPcscfCursor = 0;
@@ -325,6 +329,37 @@ final class JoanAppRegister {
                 return sb + "FAIL: superseded by network/state change";
             }
             String one = tryPcscf(ctx, n, id, pani, cand, perTry, epoch);
+            /* A registrar that refuses the identity the REGISTER is
+             * addressed to gets the card's next one, at once and through
+             * the same P-CSCF: nothing about the node was wrong, and a
+             * backoff would only put minutes between two requests that
+             * differ in one URI. Once per cycle -- a subscriber who is
+             * refused under every identity is refused, and the nodes
+             * still to come hear only the first. */
+            while (!ladderSpent && JoanIsim.impuRefused(one)) {
+                Id nextId = id.next();
+                if (nextId == null) {
+                    ladderSpent = true;
+                    forgetAccepted();
+                    id = top;
+                    break;
+                }
+                JoanTrace.note("app register pcscf_try=" + tried
+                        + " impu " + (id.rung + 1) + "/" + id.ladder.length
+                        + " refused: " + one);
+                JoanTrace.note("app register offering impu "
+                        + (nextId.rung + 1) + "/" + nextId.ladder.length
+                        + " " + JoanIsim.impuShape(nextId.impu, nextId.realm));
+                id = nextId;
+                if (superseded(epoch)) {
+                    break;
+                }
+                one = tryPcscf(ctx, n, id, pani, cand, perTry, epoch);
+            }
+            if (one != null && one.contains("reg1=401 ")) {
+                /* Challenged, so the registrar knows this identity. */
+                rememberAccepted(id);
+            }
             /* Follow a Use Proxy once, to the node the core named.
              *
              * Only an IP literal: resolving an FQDN here would put a
@@ -488,7 +523,11 @@ final class JoanAppRegister {
                                    long epoch) {
         SecureRandom rng = new SecureRandom();
         JoanSipBuilder.Params mine = JoanSipBuilder.Params.random(rng);
-        JoanSipBuilder.Txn txn = REG_SERIES.newAttempt(id.impi, mine, rng);
+        /* Keyed on both identities: a REGISTER for another public
+         * identity is another registration, and must not arrive as the
+         * next request of the one that was just refused. */
+        JoanSipBuilder.Txn txn = REG_SERIES.newAttempt(
+                id.impi + "\n" + id.impu, mine, rng);
         /* One CSeq per REGISTER transaction, not per build: REG1 is built
          * twice (a UDP variant and a TCP variant) and both are the same
          * transaction, so they must carry the same number. */
@@ -575,6 +614,10 @@ final class JoanAppRegister {
         }
         sb.append(first.diagnostic);
         String r1 = first.reply;
+        /* When the challenge arrived. The P-CSCF holds its side of the
+         * security association only for a while after sending it, and
+         * how long joan then takes to answer was never in the trace. */
+        long challengeAt = System.currentTimeMillis();
         if (superseded(epoch)) {
             return sb + "FAIL: superseded by network/state change";
         }
@@ -603,9 +646,20 @@ final class JoanAppRegister {
         if (p1.status != 401) {
             return sb + "FAIL: reg1 unexpected";
         }
-        if (p1.wwwAuth == null || p1.secServer == null) {
+        /* A 401 that challenges but names no Security-Server: the
+         * P-CSCF is not negotiating IPsec with us. SK Telecom answers
+         * this way (2026-12-11, all three of its P-CSCFs, every attempt).
+         * Whether that is "no IPsec here" or "none of what you offered"
+         * the response does not say, and the only way to learn is to
+         * answer the challenge on the unprotected port and read what
+         * comes back. Allowed per carrier, not by default: on a network
+         * that does protect signalling, a 401 stripped of its
+         * Security-Server is exactly what a downgrade would look like. */
+        final boolean plainOk = JoanSecAgree.plainAllowed();
+        if (p1.wwwAuth == null || (p1.secServer == null && !plainOk)) {
             return sb + "FAIL: 401 missing challenge/sec-server";
         }
+        boolean plain;
 
         String nonce;
         String algo;
@@ -653,20 +707,31 @@ final class JoanAppRegister {
              * tester's trace answers the question without a capture. */
             JoanTrace.note("sec-server raw: "
                     + (p1.secServer == null ? "(absent)" : p1.secServer));
-            sb.append("sec_rows=")
-                    .append(JoanSecAgree.rawMechanismCount(p1.secServer))
-                    .append(" sec_parsed=")
-                    .append(JoanSecAgree.parseAll(p1.secServer).size())
-                    .append(' ');
-            pcscfSec = JoanSecAgree.select(p1.secServer);
-            if (pcscfSec == null) {
-                return sb + "FAIL: no supported Security-Server mechanism";
+            plain = p1.secServer == null;
+            if (plain) {
+                pcscfSec = null;
+                sb.append("sec_rows=0 sec=none(plain) ");
+                if (!JoanSipBuilder.secAgreeOffer()) {
+                    sb.append("sec_offer=off ");
+                }
+            } else {
+                sb.append("sec_rows=")
+                        .append(JoanSecAgree.rawMechanismCount(p1.secServer))
+                        .append(" sec_parsed=")
+                        .append(JoanSecAgree.parseAll(p1.secServer).size())
+                        .append(' ');
+                pcscfSec = JoanSecAgree.select(p1.secServer);
+                if (pcscfSec == null) {
+                    return sb
+                            + "FAIL: no supported Security-Server mechanism";
+                }
+                sb.append("ealg=").append(pcscfSec.ealg)
+                        .append(" alg=").append(pcscfSec.alg)
+                        .append(" offered=")
+                        .append(JoanSecAgree.offerSummary(
+                                p1.secServer, pcscfSec))
+                        .append(' ');
             }
-            sb.append("ealg=").append(pcscfSec.ealg)
-                    .append(" alg=").append(pcscfSec.alg)
-                    .append(" offered=")
-                    .append(JoanSecAgree.offerSummary(p1.secServer, pcscfSec))
-                    .append(' ');
             if (superseded(epoch)) {
                 return sb + "FAIL: superseded by network/state change";
             }
@@ -764,7 +829,8 @@ final class JoanAppRegister {
             if (pr.status != 401) {
                 return sb + "FAIL: resync unexpected";
             }
-            if (pr.wwwAuth == null || pr.secServer == null) {
+            if (pr.wwwAuth == null
+                    || (pr.secServer == null && !plainOk)) {
                 return sb + "FAIL: resync 401 missing challenge/sec-server";
             }
             if (JoanSipBuilder.extractNonce(pr.wwwAuth) == null
@@ -775,6 +841,7 @@ final class JoanAppRegister {
                 return sb + "FAIL: resync nonce unchanged";
             }
             p1 = pr;
+            challengeAt = System.currentTimeMillis();
         }
         byte[] res = JoanSipCrypto.hexBytes(parts[0]);
         byte[] ck = JoanSipCrypto.hexBytes(parts[1]);
@@ -794,20 +861,29 @@ final class JoanAppRegister {
             return sb + "FAIL: superseded by network/state change";
         }
 
-        JoanSipCrypto.EspKeys keys;
-        try {
-            keys = JoanSipCrypto.espKeys(pcscfSec.alg, pcscfSec.ealg, ck, ik);
-        } catch (IllegalArgumentException e) {
-            return sb + "FAIL: " + e.getMessage();
+        JoanSipCrypto.EspKeys keys = null;
+        if (!plain) {
+            try {
+                keys = JoanSipCrypto.espKeys(
+                        pcscfSec.alg, pcscfSec.ealg, ck, ik);
+            } catch (IllegalArgumentException e) {
+                return sb + "FAIL: " + e.getMessage();
+            }
         }
+        /* Where REG2 and everything after it goes: the port the P-CSCF
+         * named for its protected server, or -- with no SA -- the same
+         * unprotected port REG1 reached it on. */
+        final int peerPort = plain
+                ? JoanSipBuilder.pcscfSipPort() : pcscfSec.portS;
 
         JoanSipBuilder.Challenge ch = new JoanSipBuilder.Challenge(
                 nonce, algo, p1.secServer, realm, qop);
         /* Likewise one number for REG2, shared by its UDP and TCP forms. */
         int reg2Cseq = REG_SERIES.nextCseq();
 
-        IpSecManager ipsec = ctx.getSystemService(IpSecManager.class);
-        if (ipsec == null) {
+        IpSecManager ipsec = plain
+                ? null : ctx.getSystemService(IpSecManager.class);
+        if (!plain && ipsec == null) {
             return sb + "FAIL: no IpSecManager";
         }
 
@@ -819,50 +895,70 @@ final class JoanAppRegister {
         DatagramSocket sockC = null, sockS = null;
         Socket tcpKeep = null;
         try {
-            spiUeC = ipsec.allocateSecurityParameterIndex(n.local, (int) mine.spiC);
-            spiUeS = ipsec.allocateSecurityParameterIndex(n.local, (int) mine.spiS);
-            spiPeerC = ipsec.allocateSecurityParameterIndex(pcscf, (int) pcscfSec.spiC);
-            spiPeerS = ipsec.allocateSecurityParameterIndex(pcscf, (int) pcscfSec.spiS);
-            sb.append("spi_in=")
-                    .append(spiUeC.getSpi() == (int) mine.spiC ? "exact" : "diff")
-                    .append(" spi_out_named=")
-                    .append(spiPeerS.getSpi() == (int) pcscfSec.spiS ? "exact" : "diff")
-                    .append(' ');
-
-            IpSecTransform.Builder b = new IpSecTransform.Builder(ctx)
-                    .setAuthentication(new IpSecAlgorithm(
-                            keys.androidAuth.equals("hmac(sha1)")
-                                    ? IpSecAlgorithm.AUTH_HMAC_SHA1
-                                    : IpSecAlgorithm.AUTH_HMAC_MD5,
-                            keys.authKey, keys.authTruncBits));
-            if (keys.hasEncryption()) {
-                b.setEncryption(new IpSecAlgorithm(
-                        IpSecAlgorithm.CRYPT_AES_CBC, keys.encKey));
-            }
-
-            outC = b.buildTransportModeTransform(n.local, spiPeerS);
-            inC = b.buildTransportModeTransform(pcscf, spiUeC);
-            outS = b.buildTransportModeTransform(n.local, spiPeerC);
-            inS = b.buildTransportModeTransform(pcscf, spiUeS);
-
+            /* The two ports are bound either way. With an SA they are
+             * the protected client and server ports; without one they
+             * are simply where this registration lives, and the Contact
+             * names the second exactly as it would have. */
             sockC = boundUdp(n.network, n.local, mine.portC);
             sockS = boundUdp(n.network, n.local, mine.portS);
-            ipsec.applyTransportModeTransform(sockC,
-                    IpSecManager.DIRECTION_OUT, outC);
-            sb.append("apply_out=ok ");
-            String inNote = "in=ok";
-            try {
-                ipsec.applyTransportModeTransform(sockC,
-                        IpSecManager.DIRECTION_IN, inC);
-                ipsec.applyTransportModeTransform(sockS,
-                        IpSecManager.DIRECTION_IN, inS);
-                ipsec.applyTransportModeTransform(sockS,
-                        IpSecManager.DIRECTION_OUT, outS);
-            } catch (Exception e) {
-                inNote = "in=FAIL(" + brief(e) + ")";
-            }
-            sb.append(inNote).append(' ');
+            if (plain) {
+                sb.append("ipsec=none ");
+            } else {
+                spiUeC = ipsec.allocateSecurityParameterIndex(n.local, (int) mine.spiC);
+                spiUeS = ipsec.allocateSecurityParameterIndex(n.local, (int) mine.spiS);
+                spiPeerC = ipsec.allocateSecurityParameterIndex(pcscf, (int) pcscfSec.spiC);
+                spiPeerS = ipsec.allocateSecurityParameterIndex(pcscf, (int) pcscfSec.spiS);
+                sb.append("spi_in=")
+                        .append(spiUeC.getSpi() == (int) mine.spiC ? "exact" : "diff")
+                        .append(" spi_out_named=")
+                        .append(spiPeerS.getSpi() == (int) pcscfSec.spiS ? "exact" : "diff")
+                        .append(' ');
 
+                IpSecTransform.Builder b = new IpSecTransform.Builder(ctx)
+                        .setAuthentication(new IpSecAlgorithm(
+                                keys.androidAuth.equals("hmac(sha1)")
+                                        ? IpSecAlgorithm.AUTH_HMAC_SHA1
+                                        : IpSecAlgorithm.AUTH_HMAC_MD5,
+                                keys.authKey, keys.authTruncBits));
+                if (keys.hasEncryption()) {
+                    b.setEncryption(new IpSecAlgorithm(
+                            IpSecAlgorithm.CRYPT_AES_CBC, keys.encKey));
+                }
+
+                outC = b.buildTransportModeTransform(n.local, spiPeerS);
+                inC = b.buildTransportModeTransform(pcscf, spiUeC);
+                outS = b.buildTransportModeTransform(n.local, spiPeerC);
+                inS = b.buildTransportModeTransform(pcscf, spiUeS);
+
+                ipsec.applyTransportModeTransform(sockC,
+                        IpSecManager.DIRECTION_OUT, outC);
+                sb.append("apply_out=ok ");
+                String inNote = "in=ok";
+                try {
+                    ipsec.applyTransportModeTransform(sockC,
+                            IpSecManager.DIRECTION_IN, inC);
+                    ipsec.applyTransportModeTransform(sockS,
+                            IpSecManager.DIRECTION_IN, inS);
+                    ipsec.applyTransportModeTransform(sockS,
+                            IpSecManager.DIRECTION_OUT, outS);
+                } catch (Exception e) {
+                    inNote = "in=FAIL(" + brief(e) + ")";
+                }
+                sb.append(inNote).append(' ');
+            }
+
+            if (!plain && JoanSipCrypto.lab3des()) {
+                /* The window in which the kernel states are replaced. */
+                int hold = JoanSipCrypto.lab3desWaitMs();
+                sb.append("lab3des=wait").append(hold).append("ms ");
+                JoanTrace.note("lab3des: SAs up as placeholders; "
+                        + "waiting " + hold + "ms for replacement");
+                try {
+                    Thread.sleep(Math.max(0, hold - 300));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             try {
                 Thread.sleep(300);
             } catch (InterruptedException ie) {
@@ -875,6 +971,12 @@ final class JoanAppRegister {
             JoanSipBuilder.Id sip2 = new JoanSipBuilder.Id(
                     id.impi, id.impu, id.realm, n.localHost,
                     mine.portC, mine.portS, id.imei);
+            if (!plain && JoanSipBuilder.routeProtectedPort()) {
+                /* The protected REGISTER's first hop is the P-CSCF's
+                 * protected server port, which is where it is sent. The
+                 * next attempt resets this when it builds its REG1. */
+                JoanSipBuilder.setPcscfRoute(routeHost, peerPort);
+            }
             String xfrmBefore = JoanXfrmStats.capture();
             String r2 = null;
             int reg2Retx = 0;
@@ -894,6 +996,23 @@ final class JoanAppRegister {
                         n.mtu, ipv6Reg2)
                         || JoanSipBuilder.preferTcp(realm, reg2Udp.length(),
                         n.mtu, ipv6Reg2);
+                /* reg2_dt: challenge to the moment the answer starts
+                 * leaving. via: the sent-by port the answer names, which
+                 * is the server port on a network that is sent what a
+                 * stock handset sends (JoanSipBuilder.setViaServerPort). */
+                sb.append("reg2_dt=")
+                        .append(System.currentTimeMillis() - challengeAt)
+                        .append("ms via=")
+                        .append(JoanSipBuilder.viaSentByPort(sip2, !plain)
+                                == mine.portS ? "port-s" : "port-c")
+                        .append(" route=")
+                        .append(!JoanSipBuilder.routeHeaderInReg() ? "none"
+                                : (!plain && JoanSipBuilder
+                                        .routeProtectedPort())
+                                        ? "protected" : "discovery")
+                        .append(" reg_tpt=")
+                        .append(JoanSipBuilder.regTransport())
+                        .append(' ');
                 sb.append("reg2len=").append(reg2Udp.length())
                         .append(" reg2_mtu=").append(n.mtu)
                         .append(" reg2_hdrs=").append(
@@ -904,11 +1023,11 @@ final class JoanAppRegister {
                         .append(' ');
                 if (!tcpReg2) {
                     sb.append("reg2send=").append(mine.portC).append("->")
-                            .append(pcscfSec.portS).append(" tpt=udp ");
-                    JoanSipCapture.record("REG2 request (udp, protected)",
+                            .append(peerPort).append(" tpt=udp ");
+                    JoanSipCapture.record("REG2 request (udp" + (plain ? ", plain)" : ", protected)"),
                             reg2Udp);
                     JoanRegTransport.UdpResult ur = JoanRegTransport
-                            .sendRecvUdp(sockC, sockS, pcscf, pcscfSec.portS,
+                            .sendRecvUdp(sockC, sockS, pcscf, peerPort,
                                     reg2Bytes, REG2_TIMEOUT_MS, reg2Udp);
                     if (ur != null) {
                         r2 = ur.reply;
@@ -917,7 +1036,7 @@ final class JoanAppRegister {
                             sb.append(ur.stats.summary("reg2"));
                         }
                     }
-                    JoanSipCapture.record("REG2 response (udp, protected)", r2);
+                    JoanSipCapture.record("REG2 response (udp" + (plain ? ", plain)" : ", protected)"), r2);
                     r2Identity = reg2Udp;
                 } else {
                     /* Same message, TCP Via. Stock reuses this client
@@ -929,18 +1048,18 @@ final class JoanAppRegister {
                             reg2Tcp.getBytes(StandardCharsets.US_ASCII);
                     r2Identity = reg2Tcp;
                     sb.append("reg2send=").append(mine.portC).append("->")
-                            .append(pcscfSec.portS).append(" tpt=tcp ");
+                            .append(peerPort).append(" tpt=tcp ");
                     try {
-                        JoanSipCapture.record("REG2 request (tcp, protected)",
+                        JoanSipCapture.record("REG2 request (tcp" + (plain ? ", plain)" : ", protected)"),
                                 reg2Tcp);
                         JoanRegTransport.TcpResult tr = JoanRegTransport
                                 .sendRecvTcp(n.network, n.local, mine.portC,
-                                        pcscf, pcscfSec.portS, tcpBytes,
+                                        pcscf, peerPort, tcpBytes,
                                         REG2_TIMEOUT_MS, ipsec, inC, outC,
                                         reg2Tcp);
                         r2 = tr.reply;
                         tcpKeep = tr.keep;
-                        JoanSipCapture.record("REG2 response (tcp, protected)",
+                        JoanSipCapture.record("REG2 response (tcp" + (plain ? ", plain)" : ", protected)"),
                                 r2);
                     } catch (JoanRegTransport.TcpFail tf) {
                         sb.append("tcp_fail=").append(tf.phase);
@@ -979,7 +1098,7 @@ final class JoanAppRegister {
                                 reg2Udp);
                         JoanRegTransport.UdpResult ur = JoanRegTransport
                                 .sendRecvUdp(sockC, sockS, pcscf,
-                                        pcscfSec.portS, reg2Bytes,
+                                        peerPort, reg2Bytes,
                                         REG2_TIMEOUT_MS, reg2Udp);
                         if (ur != null) {
                             r2 = ur.reply;
@@ -1047,11 +1166,12 @@ final class JoanAppRegister {
             }
             if (p2.status >= 200 && p2.status < 300) {
                 sb.append(" OK");
-                JoanSipUa.adopt(ctx, n.network, n.local, pcscf, pcscfSec.portS,
+                JoanSipUa.adopt(ctx, n.network, n.local, pcscf, peerPort,
                         sip2, pani, p1.secServer, r2,
                         sockC, sockS, tcpKeep, ipsec,
-                        new AutoCloseable[] { outC, inC, outS, inS,
-                                spiUeC, spiUeS, spiPeerC, spiPeerS });
+                        plain ? null
+                                : new AutoCloseable[] { outC, inC, outS, inS,
+                                        spiUeC, spiUeS, spiPeerC, spiPeerS });
                 sockC = null;
                 sockS = null;
                 tcpKeep = null;
@@ -1098,13 +1218,132 @@ final class JoanAppRegister {
 
     private static final class Id {
         final String impi, impu, realm, imei;
+        /** Every public identity worth offering, this one included. */
+        final String[] ladder;
+        /** Where on the ladder this one stands. */
+        final int rung;
 
         Id(String impi, String impu, String realm, String imei) {
+            this(impi, impu, realm, imei, new String[] { impu }, 0);
+        }
+
+        Id(String impi, String impu, String realm, String imei,
+           String[] ladder, int rung) {
             this.impi = impi;
             this.impu = impu;
             this.realm = realm;
             this.imei = imei;
+            this.ladder = ladder;
+            this.rung = rung;
         }
+
+        /** The same subscriber under the next public identity, or null. */
+        Id next() {
+            int k = rung + 1;
+            return k < ladder.length
+                    ? new Id(impi, ladder[k], realm, imei, ladder, k) : null;
+        }
+    }
+
+    /**
+     * The public identity a registrar last took a REGISTER for, and the
+     * private identity it belongs to. A registration that had to step
+     * past a refused identity starts the next cycle where it ended up
+     * instead of offering the refused one again every few minutes.
+     * Memory only: a new card or a restart begins from the top.
+     */
+    private static volatile String sAcceptedImpi;
+    private static volatile String sAcceptedImpu;
+
+    private static void rememberAccepted(Id id) {
+        sAcceptedImpi = id.impi;
+        sAcceptedImpu = id.impu;
+    }
+
+    private static void forgetAccepted() {
+        sAcceptedImpi = null;
+        sAcceptedImpu = null;
+    }
+
+    /** Where on a ladder to start: the identity last taken, else the top. */
+    static int startRung(String impi, String[] ladder, String acceptedImpi,
+                         String acceptedImpu) {
+        if (impi == null || acceptedImpu == null
+                || !impi.equals(acceptedImpi)) {
+            return 0;
+        }
+        for (int i = 0; i < ladder.length; i++) {
+            if (acceptedImpu.equals(ladder[i])) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    /** How the last ladder was described, so the trace says it once. */
+    private static volatile String sLadderNote;
+
+    /**
+     * The public identities to offer for this card, best first.
+     *
+     * <p>Two settings let the person holding the handset decide instead,
+     * for a card that matches nothing seen before:
+     * <pre>
+     *   adb shell settings put global joan_impu 'sip:user@host'
+     *   adb shell settings put global joan_impu_index 1
+     * </pre>
+     * The first names the identity outright; the second takes one card
+     * record as written, counting from 0. Either one is offered alone.
+     */
+    private static String[] publicIdentities(Context ctx, List<String> card,
+                                             String fallback, String domain) {
+        String asked = null;
+        int index = -1;
+        try {
+            asked = android.provider.Settings.Global.getString(
+                    ctx.getContentResolver(), "joan_impu");
+            index = android.provider.Settings.Global.getInt(
+                    ctx.getContentResolver(), "joan_impu_index", -1);
+        } catch (Throwable ignored) {
+            // no override
+        }
+        List<String> ladder;
+        String how;
+        if (asked != null && JoanIsim.registrable(asked.trim())) {
+            ladder = new ArrayList<>();
+            ladder.add(asked.trim());
+            how = "setting";
+        } else if (index >= 0 && index < card.size()
+                && card.get(index) != null && !card.get(index).isEmpty()) {
+            ladder = new ArrayList<>();
+            ladder.add(card.get(index));
+            how = "record " + index;
+        } else {
+            ladder = JoanIsim.impuLadder(card, domain);
+            how = "auto";
+        }
+        if (ladder.isEmpty() && fallback != null && !fallback.isEmpty()) {
+            ladder.add(fallback);
+        }
+        /* Shapes only. The user part of each is a subscriber's number. */
+        StringBuilder note = new StringBuilder("impu card=");
+        note.append(card.size()).append('[');
+        for (int i = 0; i < card.size(); i++) {
+            note.append(i == 0 ? "" : " ")
+                    .append(JoanIsim.impuShape(card.get(i), domain));
+        }
+        note.append("] offer=[");
+        for (int i = 0; i < ladder.size(); i++) {
+            note.append(i == 0 ? "" : " ")
+                    .append(JoanIsim.impuShape(ladder.get(i), domain));
+        }
+        note.append("] by=").append(how);
+        String line = note.toString();
+        if (!line.equals(sLadderNote)) {
+            sLadderNote = line;
+            JoanTrace.note(line);
+        }
+        return ladder.toArray(new String[0]);
     }
 
     @SuppressWarnings("unchecked")
@@ -1209,7 +1448,8 @@ final class JoanAppRegister {
         Read impiRead = readIsim(tm, "getIsimImpi");
         Read domainRead = readIsim(tm, "getIsimDomain");
         String impi = impiRead.value;
-        String impu = firstImpu(tm);
+        List<String> cardImpus = allImpus(tm);
+        String impu = cardImpus.isEmpty() ? null : cardImpus.get(0);
         String domain = domainRead.value;
         String imei = hidden(tm, "getImei");
         /* Outcomes only -- never the values. An IMPI contains the IMSI. */
@@ -1236,6 +1476,7 @@ final class JoanAppRegister {
                 }
                 if ((impu == null || impu.isEmpty()) && !card.impu.isEmpty()) {
                     impu = card.impu.get(0);
+                    cardImpus = card.impu;
                 }
                 JoanTrace.note("isim read: recovered from ADF_ISIM directly");
             }
@@ -1276,7 +1517,17 @@ final class JoanAppRegister {
         JoanTrace.note("ims realm=" + realm + " source="
                 + (domain != null && !domain.isEmpty()
                         ? "isim" : "derived-from-imsi"));
-        return new Id(impi, impu, realm, imei == null ? "" : imei);
+        /* Which of the card's public identities to register. The first
+         * record is the emergency one by TS 31.103, and on a card that
+         * keeps a separate host for it that is not the one an ordinary
+         * registration is addressed to. */
+        String[] ladder = publicIdentities(ctx, cardImpus, impu, realm);
+        if (ladder.length == 0) {
+            ladder = new String[] { impu };
+        }
+        int rung = startRung(impi, ladder, sAcceptedImpi, sAcceptedImpu);
+        return new Id(impi, ladder[rung], realm, imei == null ? "" : imei,
+                ladder, rung);
     }
 
     /** Why the last PANI carried no cell id, for the state row. */
@@ -1284,6 +1535,35 @@ final class JoanAppRegister {
 
     static String paniCellStatus() {
         return sPaniCell;
+    }
+
+    /**
+     * P-Access-Network-Info for a request sent now.
+     *
+     * <p>A call used the header its registration was made with, so a
+     * registration made while the cell cache was cold -- the first after
+     * boot usually is -- left every INVITE until the next refresh naming
+     * an access type and no cell. Each INVITE captured on SK Telecom went
+     * out that way (2026-12-14). The cell is what an operator reads for
+     * where the caller is, and a request is supposed to say where the
+     * handset is when it is sent.
+     *
+     * <p>Only ever improves on what the registration had: a reading
+     * without a cell, or any reading while registered over something
+     * that is not a 3GPP access, leaves the registered value in place.
+     */
+    static String paniNow(Context ctx, String registered) {
+        if (ctx == null || (registered != null && !registered.isEmpty()
+                && !registered.startsWith("3GPP-"))) {
+            return registered;
+        }
+        String now = paniFor(ctx);
+        if (now != null && now.startsWith("3GPP-")
+                && now.indexOf(";utran-cell-id-3gpp=") > 0) {
+            return now;
+        }
+        return (registered == null || registered.isEmpty()) ? now
+                : registered;
     }
 
     private static String paniFor(Context ctx) {
@@ -1703,18 +1983,25 @@ final class JoanAppRegister {
         }
     }
 
-    private static String firstImpu(TelephonyManager tm) {
+    /** EF_IMPU as the framework read it, in record order; never null. */
+    private static List<String> allImpus(TelephonyManager tm) {
+        List<String> out = new ArrayList<>();
         try {
             Method m = TelephonyManager.class.getMethod("getIsimImpu");
             Object v = m.invoke(tm);
             if (v instanceof String[]) {
-                String[] a = (String[]) v;
-                return a.length > 0 ? a[0] : null;
+                for (String s : (String[]) v) {
+                    if (s != null && !s.trim().isEmpty()) {
+                        out.add(s.trim());
+                    }
+                }
+            } else if (v != null && !String.valueOf(v).trim().isEmpty()) {
+                out.add(String.valueOf(v).trim());
             }
-            return v == null ? null : String.valueOf(v);
         } catch (Exception e) {
-            return null;
+            // none readable: the caller falls back to the private identity
         }
+        return out;
     }
 
     private static void removeXf(IpSecManager ipsec, DatagramSocket s) {

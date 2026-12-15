@@ -34,6 +34,8 @@ final class JoanDriver {
     private static final String TAG = "JoanIms";
     private static final AtomicBoolean STARTED = new AtomicBoolean(false);
     private static volatile Thread sThread;
+    /** Whether a joan_user_agent setting was present on the last pass. */
+    private static volatile boolean sUaAsked;
 
     /** Normal wait while radio/framework are still bringing IMS up. */
     private static final long WAIT_MS = 60_000L;
@@ -200,10 +202,103 @@ final class JoanDriver {
     }
 
     private static void wake() {
+        /* Whatever woke us is about to cause a REGISTER; keep the CPU up
+         * long enough for it. Let go when the loop next sleeps. */
+        JoanWake.hold(WAKE_HOLD_MS);
         Thread t = sThread;
         if (t != null) {
             t.interrupt();
         }
+    }
+
+    /** How long a wake-up may hold the CPU until the loop acts on it. */
+    private static final long WAKE_HOLD_MS = 30_000L;
+    /** And how long one registration cycle may: every node, every wait. */
+    private static final long REGISTER_HOLD_MS = 120_000L;
+
+    private static final Object SLEEP_LOCK = new Object();
+    private static long sSleepSeq;
+    private static boolean sSleeping;
+    private static boolean sAlarmFired;
+
+    /**
+     * A wait that ends when the clock says so, whether or not the CPU
+     * was awake for it. See {@link JoanWake} for why a plain sleep is
+     * not that. Used for the two waits that end in a REGISTER: the
+     * refresh of a live binding, and the backoff after a failed attempt.
+     */
+    private static void sleepOnClock(Context app, long ms)
+            throws InterruptedException {
+        long seq;
+        synchronized (SLEEP_LOCK) {
+            seq = ++sSleepSeq;
+            sSleeping = true;
+            sAlarmFired = false;
+        }
+        JoanWake.arm(app, ms, seq);
+        JoanWake.release();
+        boolean ranOut = false;
+        try {
+            Thread.sleep(ms);
+            ranOut = true;
+        } finally {
+            boolean fired;
+            synchronized (SLEEP_LOCK) {
+                sSleeping = false;
+                fired = sAlarmFired;
+                sAlarmFired = false;
+            }
+            if (fired && ranOut) {
+                /* The alarm and the sleep ended together and the
+                 * alarm's interrupt landed just after. It has nothing
+                 * left to do, and left pending it would break whatever
+                 * this thread blocks on next -- a REGISTER, usually. */
+                Thread.interrupted();
+            }
+            JoanWake.disarm(app);
+        }
+    }
+
+    /** The alarm armed for wait {@code seq} has gone off. */
+    static void alarmDue(long seq) {
+        synchronized (SLEEP_LOCK) {
+            if (!sSleeping || seq != sSleepSeq) {
+                return; // that wait is over; a newer one has its own alarm
+            }
+            sAlarmFired = true;
+            wake();
+        }
+    }
+
+    /** The model this handset was built as, which a ROM's own name hides. */
+    private static volatile String sHandsetModel;
+
+    private static String handsetModel() {
+        String m = sHandsetModel;
+        if (m != null) {
+            return m;
+        }
+        m = "";
+        for (String key : new String[] {
+                "ro.boot.vendor.lge.model.name",
+                "ro.boot.product.lge.model.name" }) {
+            try {
+                Object v = Class.forName("android.os.SystemProperties")
+                        .getMethod("get", String.class, String.class)
+                        .invoke(null, key, "");
+                if (v != null && !String.valueOf(v).trim().isEmpty()) {
+                    m = String.valueOf(v).trim();
+                    break;
+                }
+            } catch (Throwable ignored) {
+                // not readable here: the platform's own name will do
+            }
+        }
+        if (m.isEmpty() && android.os.Build.MODEL != null) {
+            m = android.os.Build.MODEL;
+        }
+        sHandsetModel = m;
+        return m;
     }
 
     static void start(Context ctx) {
@@ -220,6 +315,7 @@ final class JoanDriver {
          * cannot silently drop the VoLTE admit until the next REGISTER
          * refresh, which can be half an hour out. */
         JoanVolteCarrierGate.watch(ctx.getApplicationContext());
+        JoanWake.init(ctx.getApplicationContext());
         JoanTrace.note("starting registration driver");
         Thread t = new Thread(() -> loop(ctx.getApplicationContext()),
                 "joan-ims-cycle");
@@ -272,6 +368,10 @@ final class JoanDriver {
                             + d.reason);
                     sRegisterBackoffMs = REG_RETRY_MIN_MS;
                 sRetryStep = 0;
+                    /* Nothing to register with yet, so nothing worth
+                     * waking the handset for: whatever changes that
+                     * arrives as a poke. */
+                    JoanWake.release();
                     Thread.sleep(d.sleepMs);
                     continue;
                 }
@@ -304,12 +404,17 @@ final class JoanDriver {
                         JoanRegistration.setRegistered(true, c.pcscf);
                         logState("registered via app UA; refresh in "
                                 + (wait / 60_000L) + "m");
-                        Thread.sleep(wait);
+                        sleepOnClock(app, wait);
                         continue;
                     }
                 }
                 logState(refreshing ? "refreshing REGISTER via app UA"
                         : "attempt REGISTER via app UA");
+                /* A REGISTER is timers at both ends of a radio link, and
+                 * a CPU that suspends between the request and its answer
+                 * stops ours. Bounded twice over: the lock lets go by
+                 * itself, and the loop lets go of it at its next wait. */
+                JoanWake.hold(REGISTER_HOLD_MS);
                 String r = JoanSipUa.register(app);
                 sLastRegister = (r == null) ? "null" : r;
                 boolean ok = r != null && r.contains("reg2=200");
@@ -388,7 +493,7 @@ final class JoanDriver {
                     sRegisterBackoffMs = Math.min(REG_RETRY_MAX_MS,
                             sRegisterBackoffMs * 2);
                 }
-                Thread.sleep(waitMs);
+                sleepOnClock(app, waitMs);
                 continue;
             } catch (InterruptedException ie) {
                 // A receiver/provider/service poke woke us after a user/radio
@@ -682,6 +787,248 @@ final class JoanDriver {
                 JoanTrace.note("sms over ims=" + (sms ? "on" : "off")
                         + (smsOverride >= 0 ? " (override)" : ""));
             }
+            /* Bench experiment (doc-ko/11): offer 3DES, build AES
+             * placeholders, wait for a root shell to replace them.
+             *   adb shell settings put global joan_ipsec_3des_lab 1 */
+            boolean lab = false;
+            try {
+                lab = Settings.Global.getInt(app.getContentResolver(),
+                        "joan_ipsec_3des_lab", 0) == 1;
+            } catch (Throwable ignored) {
+                // off
+            }
+            if (lab != JoanSipCrypto.lab3des()) {
+                JoanSipCrypto.setLab3des(lab);
+                JoanTrace.note("lab3des=" + (lab ? "on" : "off"));
+            }
+            /* Which sec-agree rows to offer, over the carrier's own set:
+             *   adb shell settings put global joan_ipsec_offer 65538
+             * (0x10002, hmac-sha-1-96 with aes-cbc and nothing else).
+             * Bits as in the carrier profile: 1 md5, 2 sha1, 0x10000
+             * aes-cbc, 0x20000 null. */
+            int offerOverride = -1;
+            try {
+                offerOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_ipsec_offer", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            if (offerOverride != JoanSipCrypto.offerOverride()) {
+                JoanSipCrypto.setOfferOverride(offerOverride);
+                JoanTrace.note("ipsec offer override="
+                        + (offerOverride < 0 ? "off"
+                                : "0x" + Integer.toHexString(offerOverride)));
+            }
+            /* How long the 3DES bench mode holds the SAs (300..10000):
+             *   adb shell settings put global joan_ipsec_3des_lab_wait_ms 1500 */
+            int labWait = JoanSipCrypto.LAB3DES_WAIT_DEFAULT_MS;
+            try {
+                labWait = Settings.Global.getInt(app.getContentResolver(),
+                        "joan_ipsec_3des_lab_wait_ms", labWait);
+            } catch (Throwable ignored) {
+                // default
+            }
+            int labWaitBefore = JoanSipCrypto.lab3desWaitMs();
+            JoanSipCrypto.setLab3desWaitMs(labWait);
+            if (JoanSipCrypto.lab3desWaitMs() != labWaitBefore) {
+                JoanTrace.note("lab3des wait="
+                        + JoanSipCrypto.lab3desWaitMs() + "ms");
+            }
+            /* Which rule picks a REGISTER's transport, and whether a
+             * protected request names the server port in its Via. Both
+             * default to what a stock handset does on the Korean
+             * networks and to joan's own behaviour everywhere else:
+             *   adb shell settings put global joan_reg_transport 0|1|2|3
+             *     0 joan's MTU rule  1 the carrier's criterion
+             *     2 always UDP       3 always TCP
+             *   adb shell settings put global joan_via_server_port 0|1 */
+            int tptOverride = -1;
+            try {
+                tptOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_reg_transport", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            int regTpt = JoanSipBuilder.regTransportPolicy(mcc, tptOverride);
+            if (regTpt != JoanSipBuilder.regTransport()) {
+                JoanSipBuilder.setRegTransport(regTpt);
+                JoanTrace.note("register transport rule=" + regTpt
+                        + (tptOverride >= 0 ? " (override)" : ""));
+            }
+            int viaOverride = -1;
+            try {
+                viaOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_via_server_port", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            boolean viaServer = JoanSipBuilder.viaServerPortPolicy(mcc,
+                    viaOverride);
+            if (viaServer != JoanSipBuilder.viaServerPort()) {
+                JoanSipBuilder.setViaServerPort(viaServer);
+                JoanTrace.note("via names="
+                        + (viaServer ? "server port" : "client port")
+                        + (viaOverride >= 0 ? " (override)" : ""));
+            }
+            /* The Route of a protected REGISTER: the P-CSCF's protected
+             * port rather than the one it was discovered on.
+             *   adb shell settings put global joan_route_protected_port 0|1 */
+            int routeOverride = -1;
+            try {
+                routeOverride = Settings.Global.getInt(
+                        app.getContentResolver(),
+                        "joan_route_protected_port", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            boolean routeProt = JoanSipBuilder.routeProtectedPortPolicy(mcc,
+                    routeOverride);
+            if (routeProt != JoanSipBuilder.routeProtectedPort()) {
+                JoanSipBuilder.setRouteProtectedPort(routeProt);
+                JoanTrace.note("protected register route="
+                        + (routeProt ? "protected port" : "discovery port")
+                        + (routeOverride >= 0 ? " (override)" : ""));
+            }
+            /* How a local number is addressed in an INVITE. Per carrier;
+             * to try another form without a new build:
+             *   adb shell settings put global joan_dial_format 0|1|2|3
+             * 0 tel:N   1 tel:N;phone-context=home   2 sip:N;...;user=phone
+             * 3 tel:+CC... (a short number: tel:N;phone-context=+CC)
+             * Read on every pass, so it applies from the next
+             * registration refresh. */
+            int dialOverride = -1;
+            try {
+                dialOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_dial_format", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            JoanSipBuilder.setDialCountryCode(
+                    JoanSipBuilder.countryCodeFor(mcc));
+            /* Declaring 100rel on an INVITE: on for the Korean networks,
+             *   adb shell settings put global joan_invite_100rel 0|1 */
+            int relOverride = -1;
+            try {
+                relOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_invite_100rel", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            boolean rel = relOverride == 1
+                    || (relOverride != 0 && "450".equals(mcc));
+            if (rel != JoanSipBuilder.invite100rel()) {
+                JoanSipBuilder.setInvite100rel(rel);
+                JoanTrace.note("invite 100rel=" + (rel ? "on" : "off"));
+            }
+            int dialFormat = JoanSipBuilder.dialPolicy(mcc, dialOverride);
+            if (dialFormat != JoanSipBuilder.dialFormat()) {
+                JoanSipBuilder.setDialFormat(dialFormat);
+                JoanTrace.note("dial format=" + dialFormat
+                        + (dialOverride >= 0 ? " (override)" : ""));
+            }
+            /* What an INVITE says beyond joan's own set; a bit each:
+             * 1 P-Preferred-Service  2 P-Early-Media
+             * 4 Accept-Contact ;require;explicit  8 Accept
+             *   adb shell settings put global joan_invite_extras 0..15 */
+            int extrasOverride = -1;
+            try {
+                extrasOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_invite_extras", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            int extras = JoanSipBuilder.inviteExtrasPolicy(mcc,
+                    extrasOverride);
+            if (extras != JoanSipBuilder.inviteExtras()) {
+                JoanSipBuilder.setInviteExtras(extras);
+                JoanTrace.note("invite extras=" + extras
+                        + (extrasOverride >= 0 ? " (override)" : ""));
+            }
+            /* Offering a security agreement in REGISTER. On unless the
+             * bench says otherwise:
+             *   adb shell settings put global joan_sec_agree 0|1 */
+            int secOverride = -1;
+            try {
+                secOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_sec_agree", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            boolean secOffer = secOverride != 0;
+            if (secOffer != JoanSipBuilder.secAgreeOffer()) {
+                JoanSipBuilder.setSecAgreeOffer(secOffer);
+                JoanTrace.note("register sec-agree offer="
+                        + (secOffer ? "on" : "off (override)"));
+            }
+            /* Registering without IPsec, where the P-CSCF's 401 names
+             * no Security-Server. Per carrier; to try it elsewhere:
+             *   adb shell settings put global joan_allow_no_ipsec 1
+             * (0 forbids it even where it is the default). */
+            int plainOverride = -1;
+            try {
+                plainOverride = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_allow_no_ipsec", -1);
+            } catch (Throwable ignored) {
+                // no override
+            }
+            boolean plainOk = JoanSecAgree.plainPolicy(mcc, mnc,
+                    plainOverride);
+            if (plainOk != JoanSecAgree.plainAllowed()) {
+                JoanSecAgree.setPlainAllowed(plainOk);
+                JoanTrace.note("register without ipsec="
+                        + (plainOk ? "allowed" : "refused")
+                        + (plainOverride >= 0 ? " (override)" : ""));
+            }
+            /* A User-Agent of the tester's choosing, to find out whether
+             * a registrar refuses on the string:
+             *   adb shell settings put global joan_user_agent '<string>'
+             * Delete the key to go back to our own. Read on every pass so
+             * that the next REGISTER carries it without a reboot. */
+            String uaWanted = null;
+            try {
+                uaWanted = Settings.Global.getString(
+                        app.getContentResolver(), "joan_user_agent");
+            } catch (Throwable ignored) {
+                // no override
+            }
+            /* The form the Korean networks sort terminals by, unless the
+             * setting above says otherwise. "own" there asks for joan's
+             * own string even on those networks. */
+            String uaModel = handsetModel();
+            String uaBuild = android.os.Build.ID;
+            String uaOp = JoanSipBuilder.ttaOperator(mcc, mnc);
+            boolean uaOwn = uaWanted != null
+                    && "own".equalsIgnoreCase(uaWanted.trim());
+            String uaCarrier = uaOwn ? null
+                    : JoanSipBuilder.carrierUserAgentPolicy(mcc, mnc,
+                            uaModel, uaBuild);
+            if (!java.util.Objects.equals(uaCarrier,
+                    JoanSipBuilder.carrierUserAgent())) {
+                JoanSipBuilder.setCarrierUserAgent(uaCarrier);
+                JoanTrace.note(uaCarrier != null
+                        ? "user-agent carrier form=tta operator=" + uaOp
+                                + " len=" + uaCarrier.length()
+                        : "user-agent carrier form=off");
+            }
+            if (uaOwn) {
+                uaWanted = null;
+            }
+            String uaClean = JoanSipBuilder.cleanUserAgent(
+                    JoanSipBuilder.expandUserAgent(uaWanted, uaModel,
+                            uaBuild, uaOp));
+            boolean uaAsked = uaWanted != null && !uaWanted.trim().isEmpty();
+            if (uaAsked != sUaAsked || (uaClean == null
+                    ? JoanSipBuilder.userAgentOverridden()
+                    : !uaClean.equals(JoanSipBuilder.userAgent()))) {
+                sUaAsked = uaAsked;
+                JoanSipBuilder.setUserAgentOverride(uaClean);
+                JoanTrace.note(uaClean != null
+                        ? "user-agent override on len=" + uaClean.length()
+                        : uaAsked ? "user-agent override REFUSED (not "
+                                + "printable ASCII, or over "
+                                + JoanSipBuilder.USER_AGENT_MAX + " chars)"
+                        : "user-agent override off");
+            }
             if (tags != JoanSipBuilder.registerContactTags()) {
                 JoanSipBuilder.setRegisterContactTags(tags);
                 JoanTrace.note("register contact tags="
@@ -860,7 +1207,8 @@ final class JoanDriver {
                         : "")
                 + (platformExpirySec > 0 ? "(platform)" : "(profile)")
                 + " pcscf_port=" + JoanSipBuilder.pcscfSipPort()
-                + " ua=" + (JoanSipBuilder.sendUserAgent() ? "yes" : "no")
+                + " ua=" + (JoanSipBuilder.userAgentOverridden() ? "override"
+                        : JoanSipBuilder.sendUserAgent() ? "yes" : "no")
                 + " auth_algo="
                 + (JoanSipBuilder.sendAuthAlgorithm() ? "yes" : "no")
                 + " reg_route="

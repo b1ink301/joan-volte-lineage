@@ -764,6 +764,12 @@ final class JoanMedia {
             JoanTrace.note("media capture record_audio="
                     + (micPermitted ? "granted"
                             : "DENIED; uplink will be digital silence"));
+            try {
+                sMicFirst = android.provider.Settings.Global.getInt(
+                        app.getContentResolver(), "joan_audio_in", 0) == 1;
+            } catch (Throwable ignored) {
+                sMicFirst = false;
+            }
             rec = openRecord(inBuf);
             if (rec == null) {
                 JoanTrace.note("media no AudioRecord");
@@ -978,7 +984,11 @@ final class JoanMedia {
             AudioManager am = app.getSystemService(AudioManager.class);
             int minOut = AudioTrack.getMinBufferSize(sRate,
                     AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            int outBuf = Math.max(minOut, sFrame * 16);
+            sStereoOut = stereoOutWanted(app);
+            int outBuf = Math.max(minOut, sFrame * 16)
+                    * (sStereoOut ? 2 : 1);
+            JoanTrace.note("media play out="
+                    + (sStereoOut ? "stereo(mixer)" : "mono(voip)"));
             trk = openVoiceTrack(outBuf);
             if (trk == null) {
                 JoanTrace.note("media no play track");
@@ -1150,7 +1160,7 @@ final class JoanMedia {
                             }
                             continue;
                         }
-                        trk.write(pcm, 0, cm);
+                        playWrite(trk, pcm, cm);
                         continue;
                     }
                     int off = RTP_HDR;
@@ -1209,7 +1219,7 @@ final class JoanMedia {
                         d.actSq += dFrameSq;
                         d.actSamples += m;
                     }
-                    int wr = trk.write(pcm, 0, m);
+                    int wr = playWrite(trk, pcm, m);
                     sRecv++;
                     d.frames++;
                     if (d.frames == 1) {
@@ -1289,7 +1299,7 @@ final class JoanMedia {
                         JoanPcmu.conceal(pcm, haveLast ? lastReal : null,
                                 concealRun++);
                         sConcealed++;
-                        trk.write(pcm, 0, pcm.length);
+                        playWrite(trk, pcm, pcm.length);
                     }
                     written++;
                 }
@@ -1316,7 +1326,16 @@ final class JoanMedia {
         }
     }
 
+    /** {@code joan_audio_in}: 1 opens the capture on MIC from the start. */
+    private static volatile boolean sMicFirst;
+
     private static AudioRecord openRecord(int inBuf) {
+        if (sMicFirst) {
+            return openRecord(inBuf, new int[] {
+                    MediaRecorder.AudioSource.MIC,
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            });
+        }
         return openRecord(inBuf, new int[] {
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 MediaRecorder.AudioSource.MIC,
@@ -1491,7 +1510,7 @@ final class JoanMedia {
             d.actSq += frameSq;
             d.actSamples += m;
         }
-        int wr = trk.write(pcm, 0, m);
+        int wr = playWrite(trk, pcm, m);
         sRecv++;
         d.frames++;
         if (d.frames == 1) {
@@ -1506,13 +1525,86 @@ final class JoanMedia {
         }
     }
 
+    /**
+     * Whether the downlink is played as two identical channels.
+     *
+     * <p>A mono 8 or 16 kHz voice-call track in communication mode is
+     * what the audio policy hands to the HAL's dedicated VoIP output
+     * ({@code voip_rx}: direct, mono, 8000/16000 only). On the LG V50
+     * under LineageOS 22.2 that output does not open -- the HAL logs
+     * {@code pcm_open_prepare_helper: cannot set hw params: Invalid
+     * argument} for {@code audio-playback-voip}, retries for the length
+     * of the call, and drags the capture path through a re-route on
+     * every retry. Measured 2026-12-15 on LG U+: three calls, RTP
+     * arriving with no loss, 53 to 62 frames played in fifteen seconds
+     * and a microphone at -70 dBFS.
+     *
+     * <p>A stereo track does not fit that profile, so the policy falls
+     * back to the ordinary mixer, which every other sound on the handset
+     * already uses. Same stream type, so the same volume keys and the
+     * same earpiece/speaker routing.
+     *
+     * <pre>adb shell settings put global joan_audio_out 0|1</pre>
+     * 0 mono (the VoIP output), 1 stereo (the mixer). Unset: stereo on
+     * the V50 family, mono everywhere else.
+     */
+    static boolean stereoOutPolicy(int asked, String device, String model) {
+        if (asked == 0 || asked == 1) {
+            return asked == 1;
+        }
+        String d = device == null ? "" : device.toLowerCase(java.util.Locale.ROOT);
+        String m = model == null ? "" : model.toUpperCase(java.util.Locale.ROOT);
+        return d.startsWith("flash") || m.startsWith("LM-V50")
+                || m.startsWith("V50");
+    }
+
+    private static volatile boolean sStereoOut;
+    private static short[] sStereoBuf = new short[0];
+
+    private static boolean stereoOutWanted(Context app) {
+        int asked = -1;
+        try {
+            asked = android.provider.Settings.Global.getInt(
+                    app.getContentResolver(), "joan_audio_out", -1);
+        } catch (Throwable ignored) {
+            // no override
+        }
+        return stereoOutPolicy(asked, android.os.Build.DEVICE,
+                android.os.Build.MODEL);
+    }
+
+    /** Mono samples as interleaved stereo, left and right the same. */
+    static int toStereo(short[] mono, int n, short[] out) {
+        for (int i = 0; i < n; i++) {
+            out[2 * i] = mono[i];
+            out[2 * i + 1] = mono[i];
+        }
+        return 2 * n;
+    }
+
+    /** Write {@code n} mono samples; returns how many were taken. */
+    private static int playWrite(AudioTrack trk, short[] pcm, int n) {
+        if (!sStereoOut) {
+            return trk.write(pcm, 0, n);
+        }
+        short[] buf = sStereoBuf;
+        if (buf.length < 2 * n) {
+            buf = new short[2 * n];
+            sStereoBuf = buf;
+        }
+        int wr = trk.write(buf, 0, toStereo(pcm, n, buf));
+        return wr < 0 ? wr : wr / 2;
+    }
+
     private static AudioTrack openVoiceTrack(int outBuf) {
         try {
             AudioTrack t = new AudioTrack.Builder()
                     .setAudioAttributes(voiceAttrs())
                     .setAudioFormat(new AudioFormat.Builder()
                             .setSampleRate(sRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setChannelMask(sStereoOut
+                                    ? AudioFormat.CHANNEL_OUT_STEREO
+                                    : AudioFormat.CHANNEL_OUT_MONO)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .build())
                     .setBufferSizeInBytes(outBuf)

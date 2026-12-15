@@ -20,6 +20,8 @@ public final class TestJoanSip {
         testCodecHonesty();
         testDerivedIdentity();
         testSecAgreeOnInvite();
+        testProtectedViaAndTransport();
+        testInviteExtrasAndSecAgreeOffer();
         testAmrPayload();
         testOfferSummary();
         testSessionTimer();
@@ -29,6 +31,9 @@ public final class TestJoanSip {
         testJitterBuffer();
         testPcmu();
         testCarrierCodecs();
+        testKoreanCodecTable();
+        testImpuLadder();
+        testKoreanUserAgent();
         testRegisterRedirect();
         testRegisterShape();
         testCarrierTcpCriterion();
@@ -799,10 +804,26 @@ public final class TestJoanSip {
                     JoanSecAgree.cartesianClientValue(p2)) == 4,
                     "the CMCC-shaped mask offers all four mechanisms");
 
+            /* The Korean profiles: sha1 with 3DES and nothing else. An
+             * Android SA cannot be 3DES, so aes-cbc stands in for it and
+             * the offer stays one row, as the stock one is. */
             JoanSipCrypto.setOfferMask(0x40002);
+            String kr = JoanSecAgree.cartesianClientValue(p2);
+            check(countMechanisms(kr) == 1
+                            && kr.contains("alg=hmac-sha-1-96")
+                            && kr.contains("ealg=aes-cbc")
+                            && JoanSipCrypto.offerMask() == 0x10002,
+                    "a sha1+3DES mask offers sha1 with aes-cbc, one row");
+            check(JoanSipCrypto.implementable(0x70003) == 0x70003
+                            && JoanSipCrypto.implementable(0x10003) == 0x10003
+                            && JoanSipCrypto.implementable(-1) == -1
+                            && JoanSipCrypto.implementable(0x60002) == 0x60002,
+                    "a mask that already names aes-cbc or null is left alone");
+            JoanSipCrypto.setOfferMask(0x40000);
             check(countMechanisms(
                     JoanSecAgree.cartesianClientValue(p2)) == 4,
-                    "a 3DES-only mask falls back to the full offer");
+                    "a mask that still leaves nothing offerable falls "
+                            + "back to the full offer");
 
             /* Annotations: unparsed and non-ipsec rows are named, not
              * dropped. */
@@ -1430,6 +1451,302 @@ public final class TestJoanSip {
                 "null carrier list restores the built-in profile");
     }
 
+    /** The m=audio line of the SDP inside {@code msg}, or "". */
+    private static String audioLine(String msg) {
+        int i = msg.indexOf("m=audio ");
+        if (i < 0) {
+            return "";
+        }
+        int e = msg.indexOf("\r\n", i);
+        return e < 0 ? msg.substring(i) : msg.substring(i, e);
+    }
+
+    /** True when no payload number appears twice on the m= line. */
+    private static boolean payloadsDistinct(String mLine) {
+        String[] parts = mLine.trim().split(" ");
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (int i = 3; i < parts.length; i++) {
+            if (!seen.add(parts[i])) {
+                return false;
+            }
+        }
+        return parts.length > 3;
+    }
+
+    /**
+     * A network whose codec table is fixed is offered that table: the
+     * numbers a stock handset uses there, speech and tone together.
+     */
+    /**
+     * Which of a card's public identities an ordinary registration is
+     * addressed to. The numbers are the fixtures' own, not anybody's.
+     */
+    private static void testImpuLadder() {
+        System.out.println("== public identity ladder");
+        final String home = "lte-lguplus.co.kr";
+        final String sos = "sip:01055550100@sos." + home;
+        final String plain = "sip:01055550100@" + home;
+        final String tel = "tel:01055550100";
+        java.util.List<String> three = java.util.Arrays.asList(sos, plain, tel);
+        java.util.List<String> l3 = JoanIsim.impuLadder(three, home);
+        check(l3.size() == 2 && plain.equals(l3.get(0)) && sos.equals(l3.get(1)),
+                "the ordinary identity goes first, the emergency one last");
+        check(!l3.contains(tel),
+                "a tel URI is not something a REGISTER is addressed to");
+        java.util.List<String> l1 = JoanIsim.impuLadder(
+                java.util.Collections.singletonList(sos), home);
+        check(l1.size() == 2 && plain.equals(l1.get(0)) && sos.equals(l1.get(1)),
+                "a card with only the emergency one offers its user at home first");
+        java.util.List<String> other = JoanIsim.impuLadder(
+                java.util.Collections.singletonList(
+                        "sip:01055550100@sos.example.net"),
+                "ims.mnc006.mcc450.3gppnetwork.org");
+        check(other.size() == 3
+                        && "sip:01055550100@example.net".equals(other.get(0))
+                        && "sip:01055550100@ims.mnc006.mcc450.3gppnetwork.org"
+                                .equals(other.get(1))
+                        && "sip:01055550100@sos.example.net".equals(other.get(2)),
+                "the host without its label, then the home domain, then as written");
+        java.util.List<String> usual = java.util.Arrays.asList(
+                "sip:+821055550100@sktims.net", "sip:01055550100@sktims.net",
+                "tel:+821055550100");
+        java.util.List<String> lu = JoanIsim.impuLadder(usual, "sktims.net");
+        check(lu.size() == 2 && usual.get(0).equals(lu.get(0))
+                        && usual.get(1).equals(lu.get(1)),
+                "a card with no emergency host keeps its own order");
+        check(JoanIsim.impuLadder(null, home).isEmpty()
+                        && JoanIsim.impuLadder(
+                                new java.util.ArrayList<String>(), home).isEmpty(),
+                "no card records, no candidates");
+        java.util.List<String> onlyTel = JoanIsim.impuLadder(
+                java.util.Collections.singletonList(tel), home);
+        check(onlyTel.size() == 1 && tel.equals(onlyTel.get(0)),
+                "nothing registrable falls back to the first record, as before");
+        check(!JoanIsim.registrable("sip:a@host\r\nRoute: <sip:evil@example.invalid>")
+                        && !JoanIsim.registrable("sip:a b@host")
+                        && !JoanIsim.registrable("sip:@host")
+                        && !JoanIsim.registrable("sip:a@")
+                        && !JoanIsim.registrable("sip:a@ho<st")
+                        && !JoanIsim.registrable(null)
+                        && JoanIsim.registrable("SIP:a@Host.example:5060;x=y"),
+                "a record that could break the header line is not offered");
+        check("host.example".equals(JoanIsim.sipHost("SIP:a@Host.example:5060;x=y"))
+                        && "a".equals(JoanIsim.sipUser("sip:a@host")),
+                "user and host are read out of the URI, host lower-cased");
+        java.util.List<String> many = new java.util.ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            many.add("sip:0105555010" + i + "@" + home);
+        }
+        check(JoanIsim.impuLadder(many, home).size() == JoanIsim.IMPU_LADDER_MAX,
+                "a long card is offered a bounded number of times");
+        check("sip:d11@sos.home".equals(JoanIsim.impuShape(sos, home))
+                        && "sip:d11@home".equals(JoanIsim.impuShape(plain, home))
+                        && "tel:d11".equals(JoanIsim.impuShape(tel, home))
+                        && "sip:+12@home".equals(JoanIsim.impuShape(
+                                "sip:+821055550100@" + home, home))
+                        && "sip:x@example.net".equals(JoanIsim.impuShape(
+                                "sip:someone@example.net", home))
+                        && "none".equals(JoanIsim.impuShape(null, home)),
+                "a shape names scheme, digit count and host");
+        check(!JoanIsim.impuShape(sos, home).contains("5555")
+                        && !JoanIsim.impuShape("sip:+821055550100@x.example",
+                                home).contains("5555"),
+                "and never the number itself");
+        check("other".equals(JoanIsim.impuShape("0105:5550100@" + home, home))
+                        && "sip:x@x".equals(JoanIsim.impuShape(
+                                "sip:someone@h0105555010.example", home))
+                        && "sip:x@ims.mnc006.mcc450.3gppnetwork.org".equals(
+                                JoanIsim.impuShape("sip:someone@"
+                                        + "ims.mnc006.mcc450.3gppnetwork.org",
+                                        home)),
+                "not in a scheme and not in a host either; a network code is not one");
+        check(JoanIsim.impuRefused("reg1_rx=1 reg1=403 FAIL: reg1 unexpected")
+                        && JoanIsim.impuRefused("reg1=404 FAIL: reg1 unexpected")
+                        && !JoanIsim.impuRefused("reg1=401 reg2=200 OK")
+                        && !JoanIsim.impuRefused("reg1=401 reg2=403 FAIL")
+                        && !JoanIsim.impuRefused("reg1=503 FAIL: reg1 unexpected")
+                        && !JoanIsim.impuRefused(null),
+                "only a 403 or 404 to the unprotected REGISTER moves down the ladder");
+    }
+
+    /** The User-Agent the Korean networks are sent by default. */
+    private static void testKoreanUserAgent() {
+        System.out.println("== korean user-agent");
+        check("SKT".equals(JoanSipBuilder.ttaOperator("450", "05"))
+                        && "SKT".equals(JoanSipBuilder.ttaOperator("450", "11"))
+                        && "KT".equals(JoanSipBuilder.ttaOperator("450", "08"))
+                        && "LGU".equals(JoanSipBuilder.ttaOperator("450", "06"))
+                        && JoanSipBuilder.ttaOperator("450", "99") == null
+                        && JoanSipBuilder.ttaOperator("310", "260") == null
+                        && JoanSipBuilder.ttaOperator(null, null) == null,
+                "each Korean network has its name, nobody else has one");
+        final String lgu = "TTA-VoLTE/2.0 LM-V500N/BP1A.250505.005 "
+                + "Device_Type/Android_Phone LGU";
+        check(lgu.equals(JoanSipBuilder.carrierUserAgentPolicy("450", "06",
+                        "LM-V500N", "BP1A.250505.005")),
+                "the standard's form, this handset's model, this ROM's build");
+        check("TTA-VoLTE/2.0 V50ThinQ/0 Device_Type/Android_Phone SKT".equals(
+                        JoanSipBuilder.carrierUserAgentPolicy("450", "05",
+                                "V50 ThinQ", "")),
+                "a value is reduced to one token, and a missing build is 0");
+        check(JoanSipBuilder.carrierUserAgentPolicy("310", "260", "LM-V500N",
+                        "x") == null
+                        && JoanSipBuilder.carrierUserAgentPolicy("450", "06", "",
+                                "x") == null
+                        && JoanSipBuilder.carrierUserAgentPolicy("450", "06",
+                                "\r\n", "x") == null,
+                "no form elsewhere, and none without a model to put in it");
+        check("TTA-VoLTE/2.0 LM-V500N/V500N40d Device_Type/Android_Phone LGU"
+                        .equals(JoanSipBuilder.expandUserAgent(
+                                "TTA-VoLTE/2.0 #MODEL#/V500N40d "
+                                        + "Device_Type/Android_Phone #OPERATOR#",
+                                "LM-V500N", "ignored", "LGU")),
+                "a requested string's placeholders follow the card");
+        check("a/BP1A.1 b".equals(JoanSipBuilder.expandUserAgent(
+                        "a/#BUILD# b #OPERATOR#", "m", "BP1A.1", null))
+                        && "plain".equals(JoanSipBuilder.expandUserAgent(
+                                "plain", "m", "b", "LGU"))
+                        && JoanSipBuilder.expandUserAgent(null, "m", "b",
+                                "LGU") == null,
+                "no operator leaves the slot empty; no placeholder, no change");
+        String own = JoanSipBuilder.ownUserAgent();
+        JoanSipBuilder.setUserAgentOverride(null);
+        JoanSipBuilder.setCarrierUserAgent(lgu);
+        check(lgu.equals(JoanSipBuilder.userAgent()),
+                "the carrier form replaces ours where there is one");
+        JoanSipBuilder.setSendUserAgent(false);
+        check(JoanSipBuilder.sendUserAgent(),
+                "and is sent even where the profile sends none");
+        JoanSipBuilder.setSendUserAgent(true);
+        JoanSipBuilder.setUserAgentOverride("asked/1.0");
+        check("asked/1.0".equals(JoanSipBuilder.userAgent()),
+                "a requested string still outranks it");
+        JoanSipBuilder.setUserAgentOverride(null);
+        JoanSipBuilder.setCarrierUserAgent("bad\r\nRoute: <sip:evil@example.invalid>");
+        check(JoanSipBuilder.carrierUserAgent() == null
+                        && own.equals(JoanSipBuilder.userAgent()),
+                "a form that could break the header is not taken");
+        JoanSipBuilder.setCarrierUserAgent(null);
+        check(own.equals(JoanSipBuilder.userAgent())
+                        && own.startsWith("joan-ims"),
+                "with neither, joan says who it is");
+    }
+
+    private static void testKoreanCodecTable() {
+        JoanSipBuilder.Id id = new JoanSipBuilder.Id(
+                "user@ims.example.net", "sip:+15555550100@ims.example.net",
+                "ims.example.net", "2001:db8::2", 25000, 26000,
+                "123456789012345");
+
+        check(JoanSipBuilder.codecSourcePolicy("450", -1)
+                        == JoanSipBuilder.CODEC_SRC_PROFILE
+                        && JoanSipBuilder.codecSourcePolicy("310", -1)
+                        == JoanSipBuilder.CODEC_SRC_PLATFORM
+                        && JoanSipBuilder.codecSourcePolicy(null, -1)
+                        == JoanSipBuilder.CODEC_SRC_PLATFORM,
+                "Korean networks follow the stock table first, others the platform's");
+        check(JoanSipBuilder.codecSourcePolicy("450", 0)
+                        == JoanSipBuilder.CODEC_SRC_PLATFORM
+                        && JoanSipBuilder.codecSourcePolicy("310", 1)
+                        == JoanSipBuilder.CODEC_SRC_PROFILE
+                        && JoanSipBuilder.codecSourcePolicy("450", 2)
+                        == JoanSipBuilder.CODEC_SRC_PROFILE_ONLY,
+                "the bench setting overrides either way");
+        check(JoanSipBuilder.codecSourcePolicy("450", 3)
+                        == JoanSipBuilder.CODEC_SRC_PROFILE
+                        && JoanSipBuilder.codecSourcePolicy("310", 9)
+                        == JoanSipBuilder.CODEC_SRC_PLATFORM,
+                "a value outside the range is no override");
+
+        /* SK Telecom's table as LG's stock profile carries it: AMR-WB
+         * 100/99, AMR 98/97, telephone-event 103 and 101. */
+        java.util.List<JoanSipBuilder.Capability> skt =
+                new java.util.ArrayList<>();
+        skt.add(JoanSipBuilder.Capability.amr("AMR-WB", 16000, 100, true,
+                new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8}));
+        skt.add(JoanSipBuilder.Capability.amr("AMR-WB", 16000, 99, false,
+                new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8}));
+        skt.add(JoanSipBuilder.Capability.amr("AMR", 8000, 98, true,
+                new int[] {0, 1, 2, 3, 4, 5, 6, 7}));
+        skt.add(JoanSipBuilder.Capability.amr("AMR", 8000, 97, false,
+                new int[] {0, 1, 2, 3, 4, 5, 6, 7}));
+        JoanSipBuilder.restrictProfile(
+                java.util.Arrays.asList("AMR-WB", "AMR"));
+        JoanSipBuilder.setPcmuFloor(true);
+        JoanSipBuilder.applyCarrierCodecs(skt, 103, 101);
+
+        String inv = JoanSipBuilder.buildInvite(id, new JoanSipBuilder.Dialog(),
+                "tel:+15555550999", "<sip:[2001:db8::1]:5060;lr>",
+                "ipsec-3gpp;alg=hmac-sha-1-96", 40000, "3GPP-E-UTRAN-FDD");
+        check(audioLine(inv).equals(
+                        "m=audio 40000 RTP/AVP 100 99 98 97 0 103 101"),
+                "the offer lists the table's numbers in the table's order");
+        check(inv.contains("a=rtpmap:100 AMR-WB/16000/1")
+                        && inv.contains("a=fmtp:100 octet-align=1;"
+                        + "mode-set=0,1,2,3,4,5,6,7,8;mode-change-capability=2"),
+                "AMR-WB octet-aligned is on the table's number, with its mode-set");
+        check(inv.contains("a=rtpmap:98 AMR/8000/1")
+                        && inv.contains("a=fmtp:98 octet-align=1;"
+                        + "mode-set=0,1,2,3,4,5,6,7;mode-change-capability=2"),
+                "AMR octet-aligned is on the table's number");
+        check(inv.contains("a=rtpmap:103 telephone-event/16000")
+                        && inv.contains("a=rtpmap:101 telephone-event/8000"),
+                "the tone events take the table's numbers too");
+        check(JoanSipBuilder.telephoneEventPt(true) == 103
+                        && JoanSipBuilder.telephoneEventPt(false) == 101,
+                "and report them");
+
+        /* The same table without tone numbers: joan's defaults are 100
+         * and 101, and 100 is this table's AMR-WB. */
+        JoanSipBuilder.applyCarrierCodecs(skt, 0, 0);
+        String inv2 = JoanSipBuilder.buildInvite(id, new JoanSipBuilder.Dialog(),
+                "tel:+15555550999", "<sip:[2001:db8::1]:5060;lr>",
+                "ipsec-3gpp;alg=hmac-sha-1-96", 40000, "3GPP-E-UTRAN-FDD");
+        check(payloadsDistinct(audioLine(inv2)),
+                "a table without tone numbers never shares a number with speech");
+        check(JoanSipBuilder.telephoneEventPt(true) != 100
+                        && JoanSipBuilder.telephoneEventPt(true)
+                        != JoanSipBuilder.telephoneEventPt(false),
+                "the two tone events get numbers of their own");
+        check(JoanSipBuilder.freePayloadType(100, skt, 0) == 101
+                        && JoanSipBuilder.freePayloadType(101, skt, 101) == 102
+                        && JoanSipBuilder.freePayloadType(110, skt, 0) == 110
+                        && JoanSipBuilder.freePayloadType(127, null, 127) == 96,
+                "a taken number moves to the next free dynamic one");
+
+        /* The table and nothing added to it. */
+        JoanSipBuilder.applyCarrierCodecs(skt, 103, 101);
+        JoanSipBuilder.setPcmuFloor(false);
+        String inv3 = JoanSipBuilder.buildInvite(id, new JoanSipBuilder.Dialog(),
+                "tel:+15555550999", "<sip:[2001:db8::1]:5060;lr>",
+                "ipsec-3gpp;alg=hmac-sha-1-96", 40000, "3GPP-E-UTRAN-FDD");
+        check(audioLine(inv3).equals(
+                        "m=audio 40000 RTP/AVP 100 99 98 97 103 101")
+                        && !inv3.contains("PCMU"),
+                "without the floor the offer is the table alone");
+        /* ...but never nothing: a ROM that can open neither AMR keeps
+         * G.711, whatever the setting says. */
+        JoanSipBuilder.restrictProfile(
+                java.util.Collections.<String>emptyList());
+        String inv4 = JoanSipBuilder.buildInvite(id, new JoanSipBuilder.Dialog(),
+                "tel:+15555550999", "<sip:[2001:db8::1]:5060;lr>",
+                "ipsec-3gpp;alg=hmac-sha-1-96", 40000, "3GPP-E-UTRAN-FDD");
+        check(inv4.contains("a=rtpmap:0 PCMU/8000"),
+                "an offer is never left empty");
+
+        /* Back to the built-in table for every later test. */
+        JoanSipBuilder.setPcmuFloor(true);
+        JoanSipBuilder.applyCarrierCodecs(null, 0, 0);
+        JoanSipBuilder.restrictProfile(
+                java.util.Arrays.asList("AMR-WB", "AMR"));
+        String inv5 = JoanSipBuilder.buildInvite(id, new JoanSipBuilder.Dialog(),
+                "tel:+15555550999", "<sip:[2001:db8::1]:5060;lr>",
+                "ipsec-3gpp;alg=hmac-sha-1-96", 40000, "3GPP-E-UTRAN-FDD");
+        check(inv5.contains("a=rtpmap:96 AMR-WB/16000/1")
+                        && inv5.contains("a=rtpmap:0 PCMU/8000"),
+                "the built-in profile and its floor are back");
+    }
+
     /**
      * The REGISTER's instance-id, its optional Contact tags, and the
      * identity-free header shape used to diagnose them.
@@ -1523,6 +1840,49 @@ public final class TestJoanSip {
         check(JoanSipBuilder.buildRegister(id, txn, 1, null, null)
                         .contains("User-Agent: joan-ims"),
                 "and one whose profile sends it gets ours");
+        /* The operator's override: verbatim, and only when asked. */
+        final String stock = "TTA-VoLTE/2.0 LM-V500N/V500N30a "
+                + "Device_Type/Android_Phone SKT";
+        JoanSipBuilder.setUserAgentOverride(stock);
+        String ovReg = JoanSipBuilder.buildRegister(id, txn, 1, null, null);
+        check(ovReg.contains("User-Agent: " + stock + "\r\n")
+                        && !ovReg.contains("joan-ims"),
+                "an override replaces our User-Agent, verbatim");
+        JoanSipBuilder.setSendUserAgent(false);
+        check(JoanSipBuilder.buildRegister(id, txn, 1, null, null)
+                        .contains("User-Agent: " + stock + "\r\n"),
+                "and is sent even where the profile sends none");
+        JoanSipBuilder.setSendUserAgent(true);
+        JoanSipBuilder.setUserAgentOverride("  padded/1.0  ");
+        check("padded/1.0".equals(JoanSipBuilder.userAgent()),
+                "surrounding space is trimmed");
+        String[] refused = {
+            "x\r\nRoute: <sip:evil@example.invalid>", "x\ny", "tab\there",
+            "\uD55C\uAE00", "", "   ", null,
+            new String(new char[JoanSipBuilder.USER_AGENT_MAX + 1])
+                    .replace('\0', 'a'),
+        };
+        boolean allRefused = true;
+        for (String bad : refused) {
+            JoanSipBuilder.setUserAgentOverride(stock);
+            JoanSipBuilder.setUserAgentOverride(bad);
+            String r = JoanSipBuilder.buildRegister(id, txn, 1, null, null);
+            allRefused &= !JoanSipBuilder.userAgentOverridden()
+                    && r.contains("User-Agent: joan-ims/0.4.0-test\r\n")
+                    && !r.contains("evil");
+        }
+        check(allRefused,
+                "a CR, LF, control or non-ASCII character, an empty or an "
+                        + "over-long value is refused whole and ours is sent");
+        check(JoanSipBuilder.cleanUserAgent(new String(
+                        new char[JoanSipBuilder.USER_AGENT_MAX])
+                        .replace('\0', 'a')) != null,
+                "the length limit itself is accepted");
+        JoanSipBuilder.setUserAgentOverride(null);
+        check(!JoanSipBuilder.userAgentOverridden()
+                        && JoanSipBuilder.buildRegister(id, txn, 1, null, null)
+                                .contains("User-Agent: joan-ims/0.4.0-test"),
+                "clearing it restores ours");
         JoanSipBuilder.setUserAgentVersion(null);
         /* No dangling separator where the tags used to be: the Contact
          * must end at the instance-id's closing quote. */
@@ -2279,6 +2639,36 @@ public final class TestJoanSip {
                         .contains("smsip"),
                 "switched back off, it is gone again");
 
+        /* Registering without an SA: only where a carrier was seen to
+         * answer a 401 with no Security-Server, or on request. */
+        check(JoanSecAgree.plainPolicy("450", "05", -1)
+                        && JoanSecAgree.plainPolicy("450", "11", -1),
+                "SK Telecom may register without an SA");
+        check(!JoanSecAgree.plainPolicy("450", "08", -1)
+                        && !JoanSecAgree.plainPolicy("450", "06", -1)
+                        && !JoanSecAgree.plainPolicy("310", "260", -1)
+                        && !JoanSecAgree.plainPolicy(null, null, -1),
+                "no other carrier does by default");
+        check(JoanSecAgree.plainPolicy("450", "08", 1)
+                        && !JoanSecAgree.plainPolicy("450", "05", 0),
+                "the override decides in both directions");
+        check(!JoanSecAgree.plainAllowed(),
+                "and nothing is allowed until the driver says so");
+        final String sv = "ipsec-3gpp; alg=hmac-sha-1-96; ealg=aes-cbc; "
+                + "spi-c=1; spi-s=2; port-c=3; port-s=4";
+        String invSa = JoanSipBuilder.buildInvite(id,
+                new JoanSipBuilder.Dialog(), "tel:+155****0111",
+                null, sv, 40000, "3GPP-E-UTRAN-FDD");
+        check(invSa.contains("Require: sec-agree\r\n")
+                        && invSa.contains("Security-Verify: ipsec-3gpp"),
+                "an INVITE inside an SA requires sec-agree and verifies it");
+        String invPlain = JoanSipBuilder.buildInvite(id,
+                new JoanSipBuilder.Dialog(), "tel:+155****0111",
+                null, null, 40000, "3GPP-E-UTRAN-FDD");
+        check(!invPlain.contains("sec-agree")
+                        && !invPlain.contains("Security-Verify"),
+                "one after a registration without an SA mentions neither");
+
         JoanSipBuilder.Dialog dlg = new JoanSipBuilder.Dialog();
         String inv = JoanSipBuilder.buildInvite(id, dlg, "tel:+155****0111",
                 null, null, 40000, "3GPP-E-UTRAN-FDD");
@@ -2537,9 +2927,477 @@ public final class TestJoanSip {
          * the P-CSCF matches the request to the security association. */
         check(without.contains("Security-Verify: ipsec-3gpp"),
                 "retry INVITE keeps Security-Verify");
+        /* Given a Security-Verify to carry. With none there is no
+         * agreement to require -- a registration made without an SA --
+         * and the default has nothing to say; that case is checked with
+         * the rest of the plain-registration rules. */
         check(JoanSipBuilder.buildInvite(id, new JoanSipBuilder.Dialog(),
-                "tel:+1", null, null, 40000, "x").contains("Require: sec-agree"),
+                "tel:+1", null, "ipsec-3gpp;alg=hmac-sha-1-96", 40000, "x")
+                        .contains("Require: sec-agree"),
                 "the 7-arg form still defaults to sending it");
+
+        /* A local number and whose plan it belongs to. */
+        final String home = "ims.example";
+        check("tel:114;phone-context=ims.example".equals(
+                        JoanSipBuilder.dialUri("tel:114", home,
+                                JoanSipBuilder.DIAL_TEL_CONTEXT)),
+                "a local number names its numbering plan");
+        check("sip:114;phone-context=ims.example@ims.example;user=phone"
+                        .equals(JoanSipBuilder.dialUri("tel:114", home,
+                                JoanSipBuilder.DIAL_SIP_CONTEXT)),
+                "or does so as a sip URI, where that is the form wanted");
+        check("tel:114".equals(JoanSipBuilder.dialUri("tel:114", home,
+                        JoanSipBuilder.DIAL_BARE)),
+                "the bare form is left alone when that is the format");
+        check("tel:+15555550111".equals(JoanSipBuilder.dialUri(
+                        "tel:+15555550111", home,
+                        JoanSipBuilder.DIAL_TEL_CONTEXT)),
+                "a global number needs no context and gets none");
+        check("tel:114;phone-context=x".equals(JoanSipBuilder.dialUri(
+                        "tel:114;phone-context=x", home,
+                        JoanSipBuilder.DIAL_TEL_CONTEXT))
+                        && "sip:conf@ims.example".equals(
+                                JoanSipBuilder.dialUri("sip:conf@ims.example",
+                                        home, JoanSipBuilder.DIAL_SIP_CONTEXT))
+                        && "tel:114".equals(JoanSipBuilder.dialUri("tel:114",
+                                null, JoanSipBuilder.DIAL_TEL_CONTEXT))
+                        && JoanSipBuilder.dialUri(null, home,
+                                JoanSipBuilder.DIAL_TEL_CONTEXT) == null,
+                "a URI with parameters, a sip URI, and an unknown home "
+                        + "domain all pass through");
+        check(JoanSipBuilder.dialPolicy("450", -1)
+                        == JoanSipBuilder.DIAL_TEL_CONTEXT
+                        && JoanSipBuilder.dialPolicy("310", -1)
+                        == JoanSipBuilder.DIAL_BARE
+                        && JoanSipBuilder.dialPolicy(null, -1)
+                        == JoanSipBuilder.DIAL_BARE,
+                "Korean networks get the home-domain context by default, "
+                        + "others are left alone");
+        check(JoanSipBuilder.dialPolicy("450", 0) == JoanSipBuilder.DIAL_BARE
+                        && JoanSipBuilder.dialPolicy("310", 2)
+                        == JoanSipBuilder.DIAL_SIP_CONTEXT
+                        && JoanSipBuilder.dialPolicy("450", 7)
+                        == JoanSipBuilder.DIAL_TEL_CONTEXT
+                        && JoanSipBuilder.dialPolicy("450", 3)
+                        == JoanSipBuilder.DIAL_E164,
+                "the override picks a format; a value out of range does not");
+        String ctx = JoanSipBuilder.buildInvite(id,
+                new JoanSipBuilder.Dialog(),
+                "tel:114;phone-context=ims.example", null, null, 40000, "x");
+        check(ctx.startsWith(
+                        "INVITE tel:114;phone-context=ims.example SIP/2.0\r\n")
+                        && ctx.contains(
+                        "To: <tel:114;phone-context=ims.example>\r\n"),
+                "and the INVITE carries it in the request line and in To");
+
+        /* The global form. Numbers here are from the reserved 555 and
+         * drama ranges, not anyone's. */
+        final int e164 = JoanSipBuilder.DIAL_E164;
+        check("tel:+821055550100".equals(JoanSipBuilder.dialUri(
+                        "tel:01055550100", home, e164, "82")),
+                "a national number loses its trunk prefix for the "
+                        + "country code");
+        check("tel:+8225550100".equals(JoanSipBuilder.dialUri(
+                        "tel:025550100", home, e164, "82")),
+                "a geographic one likewise");
+        check("tel:114;phone-context=+82".equals(JoanSipBuilder.dialUri(
+                        "tel:114", home, e164, "82"))
+                        && "tel:15885550;phone-context=+82".equals(
+                                JoanSipBuilder.dialUri("tel:15885550", home,
+                                        e164, "82"))
+                        && "tel:*23;phone-context=+82".equals(
+                                JoanSipBuilder.dialUri("tel:*23", home,
+                                        e164, "82")),
+                "a number with no trunk prefix stays local and says to "
+                        + "which country");
+        check("tel:+15555550111".equals(JoanSipBuilder.dialUri(
+                        "tel:+15555550111", home, e164, "82"))
+                        && "tel:01055550100".equals(JoanSipBuilder.dialUri(
+                                "tel:01055550100", home, e164, ""))
+                        && "tel:+821055550100".equals(JoanSipBuilder.dialUri(
+                                "tel:01055550100", null, e164, "82")),
+                "already global is untouched; no country code, no "
+                        + "rewrite; the home domain is not needed");
+        check("82".equals(JoanSipBuilder.countryCodeFor("450"))
+                        && JoanSipBuilder.countryCodeFor("310").isEmpty()
+                        && JoanSipBuilder.countryCodeFor(null).isEmpty(),
+                "only the Korean plan is rewritten");
+        check(!JoanSipBuilder.buildInvite(id, new JoanSipBuilder.Dialog(),
+                        "tel:+1", null, null, 40000, "x")
+                        .contains("100rel"),
+                "an INVITE does not declare 100rel unless told to");
+        JoanSipBuilder.setInvite100rel(true);
+        check(JoanSipBuilder.buildInvite(id, new JoanSipBuilder.Dialog(),
+                        "tel:+1", null, null, 40000, "x")
+                        .contains("Supported: 100rel\r\n"),
+                "and does when it is");
+        JoanSipBuilder.setInvite100rel(false);
+
+        /* A mask of the tester's choosing sits over the carrier's. */
+        JoanSipCrypto.setOfferMask(0x40002);
+        JoanSipCrypto.setOfferOverride(0x10002);
+        check(JoanSipCrypto.algOffered("hmac-sha-1-96")
+                        && !JoanSipCrypto.algOffered("hmac-md5-96")
+                        && JoanSipCrypto.ealgOffered("aes-cbc")
+                        && !JoanSipCrypto.ealgOffered("null"),
+                "an offer override narrows the offer to what it names");
+        JoanSipCrypto.setOfferMask(0x70003);
+        check(!JoanSipCrypto.ealgOffered("null"),
+                "and a carrier profile applied later does not undo it");
+        JoanSipCrypto.setOfferOverride(-1);
+        check(JoanSipCrypto.ealgOffered("null")
+                        && JoanSipCrypto.algOffered("hmac-md5-96")
+                        && JoanSipCrypto.offerMask() == 0x70003,
+                "clearing it gives the carrier's set back");
+        JoanSipCrypto.setOfferMask(-1);
+
+        /* The 3DES bench mode: one row, as the Korean stock handsets
+         * offer it, and placeholder keys that carry CK and IK. */
+        check(!JoanSipCrypto.supportedEalg("des-ede3-cbc"),
+                "3DES is not something this stack claims to do");
+        JoanSipCrypto.setLab3des(true);
+        String labRow = JoanSecAgree.cartesianClientValue(
+                JoanSipBuilder.Params.random(
+                        new java.security.SecureRandom()));
+        check(labRow.contains("alg=hmac-sha-1-96")
+                        && labRow.contains("ealg=des-ede3-cbc")
+                        && !labRow.contains("aes-cbc")
+                        && !labRow.contains("ealg=null")
+                        && labRow.indexOf("ipsec-3gpp")
+                        == labRow.lastIndexOf("ipsec-3gpp"),
+                "the bench mode offers the one 3DES row and nothing else");
+        byte[] labCk = new byte[16];
+        byte[] labIk = new byte[16];
+        for (int i = 0; i < 16; i++) {
+            labCk[i] = (byte) (i + 1);
+            labIk[i] = (byte) (0x40 + i);
+        }
+        JoanSipCrypto.EspKeys labKeys = JoanSipCrypto.espKeys(
+                "hmac-sha-1-96", "des-ede3-cbc", labCk, labIk);
+        check(labKeys.hasEncryption()
+                        && java.util.Arrays.equals(labKeys.encKey, labCk)
+                        && labKeys.authKey.length == 20,
+                "and builds a placeholder keyed with CK and IK");
+        JoanSipCrypto.setLab3des(false);
+        boolean refused = false;
+        try {
+            JoanSipCrypto.espKeys("hmac-sha-1-96", "des-ede3-cbc",
+                    labCk, labIk);
+        } catch (IllegalArgumentException e) {
+            refused = true;
+        }
+        check(refused && !JoanSipCrypto.supportedEalg("des-ede3-cbc"),
+                "outside the bench mode 3DES is refused as before");
+    }
+
+    /**
+     * What a request sent under a security association says about where
+     * its answer goes, and which transport carries a REGISTER on the
+     * Korean networks.
+     */
+    private static void testProtectedViaAndTransport() {
+        java.security.SecureRandom rng = new java.security.SecureRandom();
+        JoanSipBuilder.Id open = new JoanSipBuilder.Id(
+                "user@ims.example.net", "sip:user@ims.example.net",
+                "ims.example.net", "192.0.2.10", 15060, 15060,
+                "123456789012345");
+        JoanSipBuilder.Id sa = new JoanSipBuilder.Id(
+                "user@ims.example.net", "sip:user@ims.example.net",
+                "ims.example.net", "192.0.2.10", 25000, 26000,
+                "123456789012345");
+        JoanSipBuilder.Params mine = new JoanSipBuilder.Params(
+                1111, 2222, 25000, 26000);
+        JoanSipBuilder.Txn txn = new JoanSipBuilder.Txn(mine, rng);
+
+        check(!JoanSipBuilder.viaServerPort(),
+                "the Via names the client port unless a network asks");
+        String legacy = JoanSipBuilder.buildRegister(sa, txn, 2, null, null);
+        check(legacy.contains("Via: SIP/2.0/UDP 192.0.2.10:25000;branch="
+                        + txn.branch + ";rport\r\n")
+                        && legacy.contains("@192.0.2.10:26000>"),
+                "by default a protected REGISTER is unchanged: client "
+                        + "port and rport in Via, server port in Contact");
+
+        check(JoanSipBuilder.viaServerPortPolicy("450", -1)
+                        && !JoanSipBuilder.viaServerPortPolicy("310", -1)
+                        && !JoanSipBuilder.viaServerPortPolicy(null, -1)
+                        && !JoanSipBuilder.viaServerPortPolicy("450", 0)
+                        && JoanSipBuilder.viaServerPortPolicy("310", 1),
+                "the Korean networks get the server port in Via, the "
+                        + "override decides anywhere");
+        final String agreed = "ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;"
+                + "spi-c=3;spi-s=4;port-c=5062;port-s=5061";
+        JoanSipBuilder.Challenge saCh = new JoanSipBuilder.Challenge(
+                "dGVzdG5vbmNlMTIzNA==", "AKAv1-MD5", agreed);
+        JoanSipBuilder.Challenge bareCh = new JoanSipBuilder.Challenge(
+                "dGVzdG5vbmNlMTIzNA==", "AKAv1-MD5", null);
+        byte[] saRes = JoanSipCrypto.hexBytes(
+                "00112233445566778899aabbccddeeff");
+        JoanSipBuilder.setViaServerPort(true);
+        try {
+            String plain2 = JoanSipBuilder.buildRegister(sa, txn, 3, bareCh,
+                    saRes);
+            check(plain2.contains("Via: SIP/2.0/UDP 192.0.2.10:25000;branch="
+                            + txn.branch + ";rport\r\n")
+                            && plain2.contains("@192.0.2.10:26000>"),
+                    "a REGISTER answering a challenge that agreed nothing "
+                            + "keeps the port it leaves from, and rport");
+            JoanSipBuilder.Dialog plainDlg = new JoanSipBuilder.Dialog();
+            String plainInv = JoanSipBuilder.buildInvite(sa, plainDlg,
+                    "tel:+1", null, null, 40000, "x");
+            check(plainInv.contains(" 192.0.2.10:25000;branch="
+                            + plainDlg.branch + ";rport\r\n"),
+                    "and so does an INVITE on a registration made without "
+                            + "an association");
+            String reg = JoanSipBuilder.buildRegister(sa, txn, 3, saCh,
+                    saRes);
+            check(reg.contains("Via: SIP/2.0/UDP 192.0.2.10:26000;branch="
+                            + txn.branch + "\r\n"),
+                    "a protected REGISTER names the protected server port "
+                            + "in Via (TS 24.229 5.1.1.2.2)");
+            check(!reg.contains("rport"),
+                    "and carries no rport, which stock adds on the "
+                            + "unprotected port only");
+            String tcp = JoanSipBuilder.buildRegister(sa, txn, 3, saCh,
+                    saRes, null, null, "3GPP-E-UTRAN-FDD", true);
+            check(tcp.contains("Via: SIP/2.0/TCP 192.0.2.10:26000;branch="
+                            + txn.branch + "\r\n"),
+                    "over TCP likewise");
+            String first = JoanSipBuilder.buildRegister(open, txn, 1, null,
+                    null);
+            check(first.contains("Via: SIP/2.0/UDP 192.0.2.10:15060;branch="
+                            + txn.branch + ";rport\r\n"),
+                    "the unprotected first REGISTER keeps its port and "
+                            + "its rport");
+            JoanSipBuilder.Dialog dlg = new JoanSipBuilder.Dialog();
+            String inv = JoanSipBuilder.buildInvite(sa, dlg, "tel:+1", null,
+                    agreed, 40000, "x");
+            check(inv.contains(" 192.0.2.10:26000;branch=" + dlg.branch
+                            + "\r\n")
+                            && !inv.contains("rport"),
+                    "an INVITE under the SA names the server port too "
+                            + "(TS 24.229 5.1.2A.1.1)");
+            String bye = JoanSipBuilder.buildBye(sa, dlg, "sip:peer@host",
+                    null, agreed, "<sip:x@y>;tag=abc",
+                    "<sip:user@ims.example.net>;tag=" + dlg.fromTag);
+            check(bye.contains(" 192.0.2.10:26000;branch=")
+                            && !bye.contains("rport"),
+                    "and so does a request inside the dialog");
+        } finally {
+            JoanSipBuilder.setViaServerPort(false);
+        }
+
+        /* Transport. SK Telecom's profile: 4096 common, 0 per family. */
+        check(JoanSipBuilder.regTransportPolicy("450", -1)
+                        == JoanSipBuilder.REG_TRANSPORT_CRITERION
+                        && JoanSipBuilder.regTransportPolicy("310", -1)
+                        == JoanSipBuilder.REG_TRANSPORT_AUTO
+                        && JoanSipBuilder.regTransportPolicy(null, -1)
+                        == JoanSipBuilder.REG_TRANSPORT_AUTO
+                        && JoanSipBuilder.regTransportPolicy("450", 0)
+                        == JoanSipBuilder.REG_TRANSPORT_AUTO
+                        && JoanSipBuilder.regTransportPolicy("310", 3)
+                        == JoanSipBuilder.REG_TRANSPORT_TCP
+                        && JoanSipBuilder.regTransportPolicy("450", 9)
+                        == JoanSipBuilder.REG_TRANSPORT_CRITERION,
+                "the Korean networks use their own criterion; the "
+                        + "override picks a rule, a value out of range "
+                        + "does not");
+        final String skt = "sktims.net";
+        JoanSipBuilder.setCarrierTransport(450, 5, 4096, 0, 0);
+        JoanSipBuilder.setPlatformPreferredTransport(
+                JoanSipBuilder.TRANSPORT_DYNAMIC_UDP_TCP);
+        try {
+            check(JoanSipBuilder.preferTcp(skt, 1561, 1500, false),
+                    "joan's own rule sends a 1561-byte REGISTER by TCP "
+                            + "on a 1500 MTU, which is what was measured");
+            JoanSipBuilder.setRegTransport(
+                    JoanSipBuilder.REG_TRANSPORT_CRITERION);
+            check(!JoanSipBuilder.preferTcp(skt, 1561, 1500, false)
+                            && !JoanSipBuilder.preferTcp(skt, 4096, 1500,
+                                    false)
+                            && JoanSipBuilder.preferTcp(skt, 4097, 1500,
+                                    false),
+                    "the carrier's criterion keeps it on UDP up to 4096 "
+                            + "bytes and no further");
+            check(JoanSipBuilder.carrierTcpCriterion(450, 5, false) == 4096
+                            && JoanSipBuilder.carrierTcpCriterion(450, 5,
+                                    true) == 4096
+                            && JoanSipBuilder.carrierTcpCriterion(450, 8,
+                                    false) == 4096,
+                    "a per-family 0 means the common value; another PLMN "
+                            + "gets the stock default");
+            JoanSipBuilder.setCarrierTransport(450, 5, 4096, 1200, 0);
+            check(JoanSipBuilder.preferTcp(skt, 1561, 1500, false)
+                            && !JoanSipBuilder.preferTcp(skt, 1561, 1500,
+                                    true),
+                    "a per-family value wins for its own family only");
+            JoanSipBuilder.setCarrierTransport(450, 5, 4096, 0, 0);
+            JoanSipBuilder.setRegTransport(JoanSipBuilder.REG_TRANSPORT_UDP);
+            check(!JoanSipBuilder.preferTcp(skt, 9000, 1500, false),
+                    "always-UDP ignores the length");
+            JoanSipBuilder.setRegTransport(JoanSipBuilder.REG_TRANSPORT_TCP);
+            check(JoanSipBuilder.preferTcp(skt, 10, 1500, false),
+                    "always-TCP likewise");
+            JoanSipBuilder.setCarrierTransport(310, 260, 1200, 0, 0);
+            check(!JoanSipBuilder.preferTcp("msg.pc.t-mobile.com", 10, 1500,
+                            false),
+                    "and T-Mobile's exception still comes first");
+            JoanSipBuilder.setRegTransport(7);
+            check(JoanSipBuilder.regTransport()
+                            == JoanSipBuilder.REG_TRANSPORT_AUTO,
+                    "a rule out of range is joan's own");
+        } finally {
+            JoanSipBuilder.setRegTransport(JoanSipBuilder.REG_TRANSPORT_AUTO);
+            JoanSipBuilder.setCarrierTransport(-1, -1, -1, 0, 0);
+            JoanSipBuilder.setPlatformPreferredTransport(-1);
+        }
+
+        /* The bench hold is bounded, and a bad value is the default. */
+        JoanSipCrypto.setLab3desWaitMs(1500);
+        check(JoanSipCrypto.lab3desWaitMs() == 1500,
+                "the 3DES bench hold can be shortened");
+        JoanSipCrypto.setLab3desWaitMs(50);
+        check(JoanSipCrypto.lab3desWaitMs()
+                        == JoanSipCrypto.LAB3DES_WAIT_DEFAULT_MS,
+                "and a value out of range goes back to five seconds");
+    }
+
+    /**
+     * What a Korean handset's INVITE says that joan's did not, registering
+     * without offering a security agreement, and the Route of a protected
+     * REGISTER.
+     */
+    private static void testInviteExtrasAndSecAgreeOffer() {
+        java.security.SecureRandom rng = new java.security.SecureRandom();
+        JoanSipBuilder.Id id = new JoanSipBuilder.Id(
+                "user@ims.example.net", "sip:user@ims.example.net",
+                "ims.example.net", "192.0.2.10", 25000, 26000,
+                "123456789012345");
+        final String icsi = "Accept-Contact: *;+g.3gpp.icsi-ref="
+                + "\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"";
+
+        check(JoanSipBuilder.inviteExtras() == 0,
+                "an INVITE carries nothing extra unless a network asks");
+        String base = JoanSipBuilder.buildInvite(id,
+                new JoanSipBuilder.Dialog(), "tel:+1", null, null, 40000, "x");
+        check(!base.contains("P-Preferred-Service")
+                        && !base.contains("P-Early-Media")
+                        && !base.contains("Accept:")
+                        && base.contains(icsi + "\r\n"),
+                "by default the INVITE is the one joan always sent");
+
+        check(JoanSipBuilder.inviteExtrasPolicy("450", -1)
+                        == JoanSipBuilder.INV_ALL
+                        && JoanSipBuilder.inviteExtrasPolicy("310", -1) == 0
+                        && JoanSipBuilder.inviteExtrasPolicy(null, -1) == 0
+                        && JoanSipBuilder.inviteExtrasPolicy("450", 0) == 0
+                        && JoanSipBuilder.inviteExtrasPolicy("310", 5) == 5
+                        && JoanSipBuilder.inviteExtrasPolicy("450", 99)
+                        == JoanSipBuilder.INV_ALL,
+                "the Korean networks get all four additions, the override "
+                        + "picks a set, a value out of range does not");
+        try {
+            JoanSipBuilder.setInviteExtras(JoanSipBuilder.INV_ALL);
+            String all = JoanSipBuilder.buildInvite(id,
+                    new JoanSipBuilder.Dialog(), "tel:+1", null, null, 40000,
+                    "x");
+            check(all.contains("P-Preferred-Service: "
+                            + "urn:urn-7:3gpp-service.ims.icsi.mmtel\r\n"),
+                    "the INVITE names the MMTel service it is for "
+                            + "(TS 24.173)");
+            check(all.contains("P-Early-Media: supported\r\n"),
+                    "declares early media");
+            check(all.contains(icsi + ";require;explicit\r\n"),
+                    "asks for an MMTel contact explicitly");
+            check(all.contains(
+                            "Accept: application/sdp, "
+                                    + "application/3gpp-ims+xml\r\n"),
+                    "and says it reads the 3GPP body a 380 may carry");
+            int blank = all.indexOf("\r\n\r\n");
+            check(blank > 0 && all.indexOf("P-Preferred-Service") < blank
+                            && all.indexOf("Accept: application") < blank
+                            && all.indexOf("P-Early-Media") < blank,
+                    "all of it in the header, none after the blank line");
+            JoanSipBuilder.setInviteExtras(
+                    JoanSipBuilder.INV_PREFERRED_SERVICE);
+            String one = JoanSipBuilder.buildInvite(id,
+                    new JoanSipBuilder.Dialog(), "tel:+1", null, null, 40000,
+                    "x");
+            check(one.contains("P-Preferred-Service: ")
+                            && !one.contains("P-Early-Media")
+                            && !one.contains("require;explicit")
+                            && !one.contains("Accept:"),
+                    "each addition is its own bit");
+            JoanSipBuilder.setInviteExtras(0x7fffff10);
+            check(JoanSipBuilder.inviteExtras() == 0,
+                    "bits outside the four are dropped");
+        } finally {
+            JoanSipBuilder.setInviteExtras(0);
+        }
+
+        /* Registering without offering an agreement. */
+        JoanSipBuilder.Params mine = new JoanSipBuilder.Params(
+                1111, 2222, 25000, 26000);
+        JoanSipBuilder.Txn txn = new JoanSipBuilder.Txn(mine, rng);
+        check(JoanSipBuilder.secAgreeOffer(),
+                "a REGISTER offers a security agreement unless told not to");
+        String offered = JoanSipBuilder.buildRegister(id, txn, 1, null, null);
+        check(offered.contains("Security-Client: ipsec-3gpp")
+                        && offered.contains("Require: sec-agree\r\n")
+                        && offered.contains("Proxy-Require: sec-agree\r\n")
+                        && offered.contains("Supported: sec-agree\r\n"),
+                "and by default says so four ways");
+        try {
+            JoanSipBuilder.setSecAgreeOffer(false);
+            String bare = JoanSipBuilder.buildRegister(id, txn, 1, null,
+                    null);
+            check(!bare.contains("Security-Client")
+                            && !bare.contains("sec-agree"),
+                    "with the offer off it names no mechanism and neither "
+                            + "requires nor declares sec-agree");
+            check(bare.contains("Supported: path\r\n")
+                            && bare.contains("Authorization: Digest ")
+                            && bare.contains("+sip.instance=")
+                            && bare.endsWith("Content-Length: 0\r\n\r\n"),
+                    "and is otherwise the same REGISTER");
+            JoanSipBuilder.Challenge noSa = new JoanSipBuilder.Challenge(
+                    "dGVzdG5vbmNlMTIzNA==", "AKAv1-MD5", null);
+            String second = JoanSipBuilder.buildRegister(id, txn, 2, noSa,
+                    JoanSipCrypto.hexBytes(
+                            "00112233445566778899aabbccddeeff"));
+            check(!second.contains("Security-")
+                            && !second.contains("sec-agree")
+                            && second.contains("response=\""),
+                    "the REGISTER that answers the challenge likewise");
+        } finally {
+            JoanSipBuilder.setSecAgreeOffer(true);
+        }
+
+        /* The Route of a protected REGISTER. */
+        check(JoanSipBuilder.routeProtectedPortPolicy("450", -1)
+                        && !JoanSipBuilder.routeProtectedPortPolicy("310", -1)
+                        && !JoanSipBuilder.routeProtectedPortPolicy(null, -1)
+                        && !JoanSipBuilder.routeProtectedPortPolicy("450", 0)
+                        && JoanSipBuilder.routeProtectedPortPolicy("310", 1),
+                "the Korean networks get the protected port in a protected "
+                        + "REGISTER's Route, the override decides anywhere");
+        boolean wasRouteInReg = JoanSipBuilder.routeHeaderInReg();
+        try {
+            JoanSipBuilder.setRouteHeaderInReg(true);
+            JoanSipBuilder.setPcscfRoute("192.0.2.1", 0);
+            String r1 = JoanSipBuilder.buildRegister(id, txn, 1, null, null);
+            JoanSipBuilder.setPcscfRoute("192.0.2.1", 5061);
+            String r2 = JoanSipBuilder.buildRegister(id, txn, 2, null, null);
+            check(r1.contains("Route: <sip:192.0.2.1:")
+                            && r2.contains("Route: <sip:192.0.2.1:5061;lr>"
+                                    + "\r\n")
+                            && !r1.contains(":5061;lr>"),
+                    "the preloaded Route follows the port it is set to");
+        } finally {
+            JoanSipBuilder.setRouteHeaderInReg(wasRouteInReg);
+            JoanSipBuilder.setPcscfRoute(null, 0);
+        }
     }
 
     /** RFC 4867 octet-aligned framing. */

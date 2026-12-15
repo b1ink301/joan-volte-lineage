@@ -277,6 +277,39 @@ final class JoanSecAgree {
         return out;
     }
 
+    private static volatile boolean sPlainAllowed;
+
+    /**
+     * Whether a registration may go on without an SA when the P-CSCF's
+     * 401 carries no Security-Server.
+     *
+     * <p>Off unless the carrier is one observed to answer that way, or
+     * the person operating the handset has asked for it. The observation
+     * so far is SK Telecom (450-05; 450-11 is the same core by the PLMN
+     * map and is included on that inference, not on a trace).
+     *
+     * @param override 1 allows it, 0 forbids it, anything else leaves the
+     *                 carrier default
+     */
+    static boolean plainPolicy(String mcc, String mnc, int override) {
+        if (override == 1) {
+            return true;
+        }
+        if (override == 0) {
+            return false;
+        }
+        return "450".equals(mcc)
+                && ("05".equals(mnc) || "11".equals(mnc));
+    }
+
+    static void setPlainAllowed(boolean on) {
+        sPlainAllowed = on;
+    }
+
+    static boolean plainAllowed() {
+        return sPlainAllowed;
+    }
+
     /**
      * The Security-Client offer. Filtered by the carrier's declared
      * algorithm set when one is loaded, full otherwise; a mask that
@@ -287,6 +320,11 @@ final class JoanSecAgree {
      */
     static String cartesianClientValue(JoanSipBuilder.Params p) {
         StringBuilder sb = new StringBuilder();
+        if (JoanSipCrypto.lab3des()) {
+            appendMechanism(sb, JoanSipCrypto.ALG_SHA1_96,
+                    JoanSipCrypto.EALG_3DES, p);
+            return sb.toString();
+        }
         for (String alg : JoanSipCrypto.OFFER_ALGS) {
             if (!JoanSipCrypto.algOffered(alg)) {
                 continue;

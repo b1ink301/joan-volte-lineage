@@ -1036,6 +1036,29 @@ final class JoanSipUa {
         JoanSipBuilder.Id id = new JoanSipBuilder.Id(
                 sId.impi, sPublicId, sId.realm, sId.localIp,
                 sId.viaPort, sId.contactPort, sId.imei);
+        /* Where the handset is now, not where it registered. */
+        try {
+            String pani = JoanAppRegister.paniNow(sApp, sPani);
+            if (pani != null && !pani.equals(sPani)) {
+                synchronized (LOCK) {
+                    sPani = pani;
+                }
+                JoanTrace.note("dial: access info refreshed cell="
+                        + (pani.indexOf(";utran-cell-id-3gpp=") > 0
+                                ? "yes" : "no"));
+            }
+        } catch (Throwable t) {
+            // The registered value stands.
+        }
+        /* A local number says whose plan it is local to, where the
+         * carrier wants that said. */
+        String shaped = JoanSipBuilder.dialUri(dest, sId.realm,
+                JoanSipBuilder.dialFormat());
+        if (shaped != null && !shaped.equals(dest)) {
+            JoanTrace.note("dial: local number, format="
+                    + JoanSipBuilder.dialFormat());
+            dest = shaped;
+        }
         JoanSipBuilder.Dialog dlg = new JoanSipBuilder.Dialog();
         dlg.privacyId = oirRestricted;
         boolean secAgree = true;

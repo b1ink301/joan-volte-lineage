@@ -170,6 +170,37 @@ public class TestJoanRegistration {
         check(!other.callId.equals(a.callId),
                 "a different identity starts a new series");
         check(series.nextCseq() == 1, "a new series restarts CSeq");
+        /* The series is keyed on the private AND the public identity: the
+         * same subscriber offered under the card's next public identity is
+         * a different registration, with its own Call-ID and its own CSeq. */
+        JoanAppRegister.RegSeries perImpu = new JoanAppRegister.RegSeries();
+        JoanSipBuilder.Txn first = perImpu.newAttempt(
+                "impi@example.invalid\nsip:a@sos.example.invalid", ports, rng);
+        perImpu.nextCseq();
+        JoanSipBuilder.Txn second = perImpu.newAttempt(
+                "impi@example.invalid\nsip:a@example.invalid", ports, rng);
+        check(!first.callId.equals(second.callId),
+                "the next public identity is a new registration");
+        check(perImpu.nextCseq() == 1, "and it counts from one");
+
+        /* Where a cycle starts on the card's ladder of public identities:
+         * at the one a registrar last challenged, for the same subscriber;
+         * otherwise at the top. */
+        String[] rungs = { "sip:a@example.invalid", "sip:a@sos.example.invalid" };
+        check(JoanAppRegister.startRung("impi@example.invalid", rungs,
+                        null, null) == 0,
+                "nothing accepted yet starts at the top");
+        check(JoanAppRegister.startRung("impi@example.invalid", rungs,
+                        "impi@example.invalid", rungs[1]) == 1,
+                "the identity last taken is where the next cycle starts");
+        check(JoanAppRegister.startRung("other@example.invalid", rungs,
+                        "impi@example.invalid", rungs[1]) == 0,
+                "another card starts at the top");
+        check(JoanAppRegister.startRung("impi@example.invalid", rungs,
+                        "impi@example.invalid", "sip:gone@example.invalid") == 0,
+                "an identity no longer on the ladder is forgotten");
+        check(JoanAppRegister.startRung(null, rungs, null, rungs[1]) == 0,
+                "no private identity, no memory");
 
         /* A reject trail names the domain, never the identity: a derived
          * IMPU carries the IMSI in its user part. */

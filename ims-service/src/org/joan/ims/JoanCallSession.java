@@ -771,8 +771,23 @@ public class JoanCallSession extends ImsCallSessionImplBase {
             return;
         }
         try {
-            l.callSessionInitiatingFailed(new ImsReasonInfo(
-                    ImsReasonInfo.CODE_UNSPECIFIED, -1, why));
+            /* 380 Alternative Service: the network will not carry this
+             * call over IMS and says to place it some other way. For a
+             * handset that way is the circuit-switched domain, and saying
+             * so lets the platform redial there instead of leaving the
+             * person looking at a call that ended for no stated reason. */
+            int code = why != null && why.startsWith("ERR invite 380")
+                    ? ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED
+                    : ImsReasonInfo.CODE_UNSPECIFIED;
+            l.callSessionInitiatingFailed(new ImsReasonInfo(code, -1, why));
+            /* And end it. start() has already reported the session as
+             * initiating and progressing, and on the V50 the platform
+             * then takes the start failure without acting on it: the
+             * log shows onCallStartFailed and nothing after, the dial
+             * screen staying up until the person hung up (2026-12-14,
+             * four calls out of four). A terminated session is what it
+             * does act on. */
+            l.callSessionTerminated(new ImsReasonInfo(code, -1, why));
         } catch (Throwable t) {
             Log.w(TAG, "fail notify " + t.getClass().getSimpleName());
         }

@@ -88,21 +88,55 @@ final class JoanCodecConfig {
          * two ways below: as the whole offer when Android's carrier
          * config says nothing, and to fill a mode-set it never supplies. */
         java.util.List<JoanSipBuilder.Capability> profileCodecs = null;
+        int profileTeWb = 0;
+        int profileTeNb = 0;
+        String mcc = null;
         try {
             android.telephony.TelephonyManager tm =
                     ctx.getSystemService(android.telephony.TelephonyManager.class);
             String mccMnc = tm == null ? null
                     : tm.createForSubscriptionId(subId).getSimOperator();
             if (mccMnc != null && mccMnc.length() >= 5) {
+                mcc = mccMnc.substring(0, 3);
                 JoanCarrierProfile cp = JoanCarrierProfile.forNetwork(ctx,
-                        mccMnc.substring(0, 3), mccMnc.substring(3));
+                        mcc, mccMnc.substring(3));
                 if (cp != null && !cp.codecs.isEmpty()) {
                     profileCodecs = cp.codecs;
+                    profileTeWb = cp.teWbPt;
+                    profileTeNb = cp.teNbPt;
                 }
             }
         } catch (Throwable t) {
             /* No profile is a normal state, not an error. */
         }
+
+        /* Which table the offer follows when both exist. The platform's
+         * is never silent -- AOSP's defaults fill it on every network
+         * that publishes nothing -- so on a network whose own table is
+         * fixed, the stock-derived one goes first. See
+         * JoanSipBuilder.codecSourcePolicy.
+         *   adb shell settings put global joan_codec_source 0..2 */
+        int srcOverride = -1;
+        try {
+            srcOverride = android.provider.Settings.Global.getInt(
+                    ctx.getContentResolver(), "joan_codec_source", -1);
+        } catch (Throwable t) {
+            // no override
+        }
+        int source = JoanSipBuilder.codecSourcePolicy(mcc, srcOverride);
+        if (profileCodecs != null
+                && source != JoanSipBuilder.CODEC_SRC_PLATFORM) {
+            boolean only = source == JoanSipBuilder.CODEC_SRC_PROFILE_ONLY;
+            JoanSipBuilder.setPcmuFloor(!only);
+            JoanSipBuilder.applyCarrierCodecs(profileCodecs, profileTeWb,
+                    profileTeNb);
+            return memo("carrier-profile-first" + (only ? "(no-g711) " : " ")
+                    + describe(profileCodecs)
+                    + " te_wb=" + JoanSipBuilder.telephoneEventPt(true)
+                    + " te_nb=" + JoanSipBuilder.telephoneEventPt(false)
+                    + (srcOverride >= 0 ? " (override)" : ""));
+        }
+        JoanSipBuilder.setPcmuFloor(true);
 
         PersistableBundle types = cfg.getPersistableBundle(
                 CarrierConfigManager.ImsVoice
@@ -110,9 +144,12 @@ final class JoanCodecConfig {
         if (types == null || types.isEmpty()) {
             /* Carrier config is silent. The stock-derived offer is a
              * better answer than our fixed three-entry table, because it
-             * is this carrier's own list rather than a generic one. */
+             * is this carrier's own list rather than a generic one. Its
+             * telephone-event numbers come with it: the table's speech
+             * and tone numbers were chosen together. */
             if (profileCodecs != null) {
-                JoanSipBuilder.applyCarrierCodecs(profileCodecs, 0, 0);
+                JoanSipBuilder.applyCarrierCodecs(profileCodecs, profileTeWb,
+                        profileTeNb);
                 return memo("carrier-profile " + describe(profileCodecs));
             }
             return fallback("carrier-silent");
@@ -224,6 +261,7 @@ final class JoanCodecConfig {
     }
 
     private static String fallback(String why) {
+        JoanSipBuilder.setPcmuFloor(true);
         JoanSipBuilder.applyCarrierCodecs(null, 0, 0);
         return memo("built-in (" + why + ")");
     }

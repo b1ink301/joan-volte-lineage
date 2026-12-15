@@ -74,12 +74,372 @@ final class JoanSipBuilder {
         sUaVersion = (version == null || version.isEmpty()) ? null : version;
     }
 
+    private static volatile String sUaOverride;
+
+    /** Longest override accepted; a header line this long is already odd. */
+    static final int USER_AGENT_MAX = 200;
+
+    /**
+     * A User-Agent the person operating this handset has asked for, in
+     * place of ours, or null for none.
+     *
+     * <p>The default stays what it is above: truthful, and nobody's
+     * imitation. This exists for one question a trace cannot answer by
+     * itself -- whether a registrar refused us for the string or for
+     * something else. Korean carriers key their stock profiles on a
+     * {@code TTA-VoLTE/...} form, and the way to find out whether that is
+     * enforced is to send it once and compare. It is a setting, typed by
+     * whoever owns the handset and the subscription; nothing here fills
+     * it in for them.
+     *
+     * <p>Sent verbatim, and sent even where the carrier's profile sends
+     * none: asking for a string and getting silence would make the
+     * comparison meaningless.
+     */
+    static void setUserAgentOverride(String ua) {
+        sUaOverride = cleanUserAgent(ua);
+    }
+
+    static boolean userAgentOverridden() {
+        return sUaOverride != null;
+    }
+
+    private static volatile String sUaCarrier;
+
+    /** The terminal profile version an LM-V500N states (TTAK.KO-06.0357). */
+    static final String TTA_VOLTE_VERSION = "2.0";
+
+    /**
+     * The operator a Korean network expects at the end of a terminal's
+     * User-Agent, or null for a network that has no such form. An MVNO
+     * registers on its host's core and names its host.
+     */
+    static String ttaOperator(String mcc, String mnc) {
+        if (!"450".equals(mcc) || mnc == null) {
+            return null;
+        }
+        switch (mnc) {
+            case "05":
+            case "11":
+                return "SKT";
+            case "02":
+            case "04":
+            case "08":
+                return "KT";
+            case "06":
+                return "LGU";
+            default:
+                return null;
+        }
+    }
+
+    /** One token of a User-Agent: a value with everything else removed. */
+    static String uaToken(String v) {
+        if (v == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < v.length() && sb.length() < 40; i++) {
+            char c = v.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_'
+                    || c == '+' || c == '-') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * The User-Agent a Korean network is sent when nobody has asked for
+     * another, or null where there is no such form.
+     *
+     * <p>The three Korean cores sort terminals by this header. SK Telecom
+     * answered {@code joan-ims} with a 401 that named no Security-Server
+     * and refused every call from the registration that followed; the
+     * same handset saying {@code TTA-VoLTE/2.0 ...} was offered an SA and
+     * registered over it (2026-12-14). It is the Korean standard's form
+     * for a VoLTE terminal, not one vendor's string: version, model and
+     * software, device type, operator. What goes into it here is this
+     * handset's own model and this ROM's own build, so the form is the
+     * standard's and the contents stay ours.
+     */
+    static String carrierUserAgentPolicy(String mcc, String mnc, String model,
+                                         String build) {
+        String op = ttaOperator(mcc, mnc);
+        String m = uaToken(model);
+        if (op == null || m.isEmpty()) {
+            return null;
+        }
+        String b = uaToken(build);
+        return cleanUserAgent("TTA-VoLTE/" + TTA_VOLTE_VERSION + " " + m + "/"
+                + (b.isEmpty() ? "0" : b)
+                + " Device_Type/Android_Phone " + op);
+    }
+
+    /**
+     * Fill in what a requested User-Agent leaves to the handset:
+     * {@code #MODEL#}, {@code #BUILD#} and {@code #OPERATOR#}. A string
+     * typed for one operator's card went out unchanged to the next
+     * operator's, naming the wrong one (2026-12-15); with the operator
+     * left as a placeholder the same setting follows the card.
+     */
+    static String expandUserAgent(String ua, String model, String build,
+                                  String operator) {
+        if (ua == null || ua.indexOf('#') < 0) {
+            return ua;
+        }
+        return ua.replace("#MODEL#", uaToken(model))
+                .replace("#BUILD#", uaToken(build))
+                .replace("#OPERATOR#", operator == null ? "" : operator)
+                .trim();
+    }
+
+    static void setCarrierUserAgent(String ua) {
+        sUaCarrier = cleanUserAgent(ua);
+    }
+
+    static String carrierUserAgent() {
+        return sUaCarrier;
+    }
+
+    /** A dialled local number goes out as it was typed: tel:114. */
+    static final int DIAL_BARE = 0;
+    /** tel:114;phone-context=home.domain (TS 24.229 5.1.2A.1.3). */
+    static final int DIAL_TEL_CONTEXT = 1;
+    /** sip:114;phone-context=home.domain@home.domain;user=phone. */
+    static final int DIAL_SIP_CONTEXT = 2;
+    /** tel:+8210...; a number with no trunk prefix gets phone-context=+82. */
+    static final int DIAL_E164 = 3;
+
+    private static volatile int sDialFormat = DIAL_BARE;
+    private static volatile String sDialCc = "";
+    private static volatile boolean sInvite100rel;
+
+    /** The country calling code for a mobile country code this stack
+     *  rewrites numbers for, or "" for one it leaves alone. */
+    static String countryCodeFor(String mcc) {
+        return "450".equals(mcc) ? "82" : "";
+    }
+
+    static void setDialCountryCode(String cc) {
+        sDialCc = cc == null ? "" : cc;
+    }
+
+    /**
+     * Whether an INVITE says it supports reliable provisional responses.
+     * invite() already answers an RSeq with a PRACK; this only declares
+     * it. Korean handsets declare it, and a core that sets up the bearer
+     * on a 183 it can rely on has reason to want it.
+     */
+    static void setInvite100rel(boolean on) {
+        sInvite100rel = on;
+    }
+
+    static boolean invite100rel() {
+        return sInvite100rel;
+    }
+
+    /**
+     * How a number that is not in international form is addressed.
+     *
+     * <p>A tel URI without a leading + is a local number, and RFC 3966
+     * requires one to say whose numbering plan it is local to. The core
+     * this stack was first built against takes the bare form anyway. SK
+     * Telecom does not: tel:114 drew a 380 with an empty body, twice
+     * (2026-12-14). So the Korean networks get the context by default and
+     * everyone else keeps what is known to work for them.
+     *
+     * @param override 0, 1 or 2 picks a format outright; anything else
+     *                 leaves the carrier default
+     */
+    static int dialPolicy(String mcc, int override) {
+        if (override >= DIAL_BARE && override <= DIAL_E164) {
+            return override;
+        }
+        /* SK Telecom answered all three forms with the same 380
+         * (2026-12-14), so the form is not what it was refusing. The
+         * home-domain context is the one with a reference behind it: it
+         * is the reference stack's default for a local number, and the
+         * form a working LG U+ client is reported to send, where the
+         * global form is reported to draw a 503. */
+        return "450".equals(mcc) ? DIAL_TEL_CONTEXT : DIAL_BARE;
+    }
+
+    /** {@code P-Preferred-Service} naming the MMTel service. */
+    static final int INV_PREFERRED_SERVICE = 1;
+    /** {@code P-Early-Media: supported}. */
+    static final int INV_EARLY_MEDIA = 2;
+    /** {@code ;require;explicit} on Accept-Contact. */
+    static final int INV_ACCEPT_CONTACT_EXPLICIT = 4;
+    /** {@code Accept: application/sdp, application/3gpp-ims+xml}. */
+    static final int INV_ACCEPT = 8;
+    static final int INV_ALL = 15;
+
+    private static volatile int sInviteExtras;
+
+    /**
+     * What an INVITE carries beyond the set this stack was built with.
+     *
+     * <p>The reference stack adds all of P-Preferred-Service,
+     * P-Early-Media and Accept to every voice INVITE, and the Korean
+     * handset standard is reported to require the first two together
+     * with an explicit Accept-Contact. joan sent none of them. The core
+     * it was built against does not mind; SK Telecom answered every
+     * INVITE with a 380 and no body (2026-12-14), and a request that does
+     * not say which service it is for is one of the things that differ
+     * from a handset it serves. Whether it is the thing is not known.
+     *
+     * <p>Per carrier, so nothing changes where calls work today:
+     * {@code adb shell settings put global joan_invite_extras 0..15}.
+     *
+     * @param override a mask of the INV_ bits, or anything else for the
+     *                 carrier's own
+     */
+    static int inviteExtrasPolicy(String mcc, int override) {
+        if (override >= 0 && override <= INV_ALL) {
+            return override;
+        }
+        return "450".equals(mcc) ? INV_ALL : 0;
+    }
+
+    static void setInviteExtras(int mask) {
+        sInviteExtras = mask & INV_ALL;
+    }
+
+    static int inviteExtras() {
+        return sInviteExtras;
+    }
+
+    private static volatile boolean sSecAgreeOffer = true;
+
+    /**
+     * Whether a REGISTER offers a security agreement at all.
+     *
+     * <p>Off, it carries no Security-Client and neither requires nor
+     * declares sec-agree, so the P-CSCF has nothing to answer with a
+     * Security-Server and the registration is made on the digest alone.
+     * That is how one handset vendor's SK Telecom settings are reported
+     * to register, and it is the one way to register there as a handset
+     * the network recognises without also taking on the protected
+     * REGISTER: SK Telecom names a Security-Server only when the
+     * User-Agent is one it knows (2026-12-14).
+     *
+     * <p>A bench switch, on everywhere by default:
+     * {@code adb shell settings put global joan_sec_agree 0|1}. It only
+     * has an effect where registering without IPsec is allowed.
+     */
+    static void setSecAgreeOffer(boolean on) {
+        sSecAgreeOffer = on;
+    }
+
+    static boolean secAgreeOffer() {
+        return sSecAgreeOffer;
+    }
+
+    static void setDialFormat(int format) {
+        sDialFormat = format;
+    }
+
+    static int dialFormat() {
+        return sDialFormat;
+    }
+
+    /**
+     * The Request-URI for a dialled destination.
+     *
+     * <p>Only a bare local tel URI is rewritten. A global number, a URI
+     * that already carries parameters, a sip URI (a conference factory, a
+     * redirect target) and anything else pass through untouched, as does
+     * everything when the home domain is unknown.
+     */
+    static String dialUri(String dest, String home, int format) {
+        return dialUri(dest, home, format, sDialCc);
+    }
+
+    static String dialUri(String dest, String home, int format, String cc) {
+        if (dest == null || format == DIAL_BARE
+                || !dest.startsWith("tel:")) {
+            return dest;
+        }
+        String n = dest.substring(4);
+        if (n.isEmpty() || n.charAt(0) == '+' || n.indexOf(';') >= 0
+                || n.indexOf('@') >= 0) {
+            return dest;
+        }
+        if (format == DIAL_E164) {
+            if (cc == null || cc.isEmpty()) {
+                return dest;
+            }
+            /* A national number is its trunk prefix and at least eight
+             * more digits; anything else -- 114, a service code, a star
+             * code -- is local to the plan and says so. */
+            boolean digits = true;
+            for (int i = 0; i < n.length(); i++) {
+                char c = n.charAt(i);
+                if (c < '0' || c > '9') {
+                    digits = false;
+                    break;
+                }
+            }
+            if (digits && n.length() >= 9 && n.charAt(0) == '0') {
+                return "tel:+" + cc + n.substring(1);
+            }
+            return "tel:" + n + ";phone-context=+" + cc;
+        }
+        if (home == null || home.isEmpty()) {
+            return dest;
+        }
+        if (format == DIAL_SIP_CONTEXT) {
+            return "sip:" + n + ";phone-context=" + home + "@" + home
+                    + ";user=phone";
+        }
+        return "tel:" + n + ";phone-context=" + home;
+    }
+
+    /**
+     * The override as it may go on the wire, or null when it may not.
+     *
+     * <p>Printable ASCII only. A CR or LF would end the header and start
+     * another of the writer's choosing, which makes this the one input
+     * here that is refused outright instead of repaired.
+     */
+    static String cleanUserAgent(String ua) {
+        if (ua == null) {
+            return null;
+        }
+        String v = ua.trim();
+        if (v.isEmpty() || v.length() > USER_AGENT_MAX) {
+            return null;
+        }
+        for (int i = 0; i < v.length(); i++) {
+            char c = v.charAt(i);
+            if (c < 0x20 || c > 0x7e) {
+                return null;
+            }
+        }
+        return v;
+    }
+
     static String userAgent() {
+        String o = sUaOverride;
+        if (o != null) {
+            return o;
+        }
+        String c = sUaCarrier;
+        if (c != null) {
+            return c;
+        }
+        return ownUserAgent();
+    }
+
+    /** What joan calls itself, whatever is being sent in its place. */
+    static String ownUserAgent() {
         return sUaVersion == null ? USER_AGENT : USER_AGENT + "/" + sUaVersion;
     }
 
     static boolean sendUserAgent() {
-        return sSendUa;
+        return sSendUa || sUaOverride != null || sUaCarrier != null;
     }
 
     /* Whether this carrier's profile allows Authorization's `algorithm`
@@ -532,6 +892,45 @@ final class JoanSipBuilder {
         return sPcscfRoute;
     }
 
+    /* Whether the preloaded Route of a protected REGISTER names the
+     * P-CSCF's protected server port. */
+    private static volatile boolean sRouteProtectedPort;
+
+    /**
+     * Name the P-CSCF's protected server port in the Route of a REGISTER
+     * that is sent under a security association.
+     *
+     * <p>TS 24.229 5.1.2A.1.1 builds the preloaded Route from the P-CSCF
+     * address and "the protected server port learnt during the
+     * registration procedure" when IMS AKA is in use, and the reference
+     * stack replaces its preloaded route with the protected port once the
+     * challenge has been answered. joan kept the discovery port, so on a
+     * network that asks for the header -- seven profiles do, SK Telecom
+     * among them -- the protected REGISTER arrived on 5061 naming 5060 as
+     * its first hop.
+     *
+     * <p>Only matters where {@link #setRouteHeaderInReg} is on. Per
+     * carrier, like the Via port, and for the same reason:
+     * {@code adb shell settings put global joan_route_protected_port 0|1}.
+     */
+    static boolean routeProtectedPortPolicy(String mcc, int override) {
+        if (override == 1) {
+            return true;
+        }
+        if (override == 0) {
+            return false;
+        }
+        return "450".equals(mcc);
+    }
+
+    static void setRouteProtectedPort(boolean on) {
+        sRouteProtectedPort = on;
+    }
+
+    static boolean routeProtectedPort() {
+        return sRouteProtectedPort;
+    }
+
     /* Whether this carrier wants the preloaded Route on a REGISTER. */
     private static volatile boolean sRouteInReg;
 
@@ -637,6 +1036,154 @@ final class JoanSipBuilder {
 
     static int platformPreferredTransport() {
         return sPlatTransport;
+    }
+
+    /** REGISTER transport: joan's own calculation. The default. */
+    static final int REG_TRANSPORT_AUTO = 0;
+    /** The carrier's own length criterion, as its shipped profile reads. */
+    static final int REG_TRANSPORT_CRITERION = 1;
+    /** UDP whatever the length. */
+    static final int REG_TRANSPORT_UDP = 2;
+    /** TCP whatever the length. */
+    static final int REG_TRANSPORT_TCP = 3;
+
+    private static volatile int sRegTransport = REG_TRANSPORT_AUTO;
+
+    /**
+     * Which rule picks the transport of a REGISTER on this network.
+     *
+     * <p>The Korean profiles carry {@code tcp_criterion_len=4096} and a
+     * per-registration value of 0, which LG's own binary reads as "use the
+     * common one": a handset the operators tested sends both REGISTERs
+     * over UDP, because neither comes near 4096 bytes. joan's MTU-derived
+     * criterion is 1300 on this bearer, so it sent the protected REGISTER
+     * over TCP first -- and on SK Telecom (2026-12-14) the SYN to the
+     * protected port was never answered, the connect ran its whole four
+     * seconds, and only then did the UDP copy leave. Whether that port
+     * serves TCP at all is not known; that the stock handset never asks
+     * it to is.
+     *
+     * <p>Scoped to MCC 450 because that is where the profile says so and
+     * where it was measured. To try another rule without a new build:
+     * {@code adb shell settings put global joan_reg_transport 0|1|2|3}.
+     *
+     * @param override one of the REG_TRANSPORT_ values, anything else
+     *                 leaves the carrier default
+     */
+    static int regTransportPolicy(String mcc, int override) {
+        if (override >= REG_TRANSPORT_AUTO && override <= REG_TRANSPORT_TCP) {
+            return override;
+        }
+        return "450".equals(mcc) ? REG_TRANSPORT_CRITERION : REG_TRANSPORT_AUTO;
+    }
+
+    static void setRegTransport(int policy) {
+        sRegTransport = (policy >= REG_TRANSPORT_AUTO
+                && policy <= REG_TRANSPORT_TCP) ? policy : REG_TRANSPORT_AUTO;
+    }
+
+    static int regTransport() {
+        return sRegTransport;
+    }
+
+    /**
+     * The length above which this carrier's shipped profile moves a
+     * message to TCP: the per-family value when it has one, the common
+     * one otherwise, 4096 (the stock GLOBAL root) when no profile is
+     * loaded for the PLMN.
+     */
+    static int carrierTcpCriterion(int mcc, int mnc, boolean ipv6) {
+        if (sProfileCriterion >= 0 && mcc == sProfileMcc
+                && mnc == sProfileMnc) {
+            int perFamily = ipv6 ? sProfileCritV6 : sProfileCritV4;
+            if (perFamily > 0) {
+                return perFamily;
+            }
+            if (sProfileCriterion > 0) {
+                return sProfileCriterion;
+            }
+        }
+        return 4096;
+    }
+
+    /* Whether a request sent under a security association names the
+     * protected SERVER port in its Via and leaves rport off. */
+    private static volatile boolean sViaServerPort;
+
+    /**
+     * Name the protected server port in the Via of a protected request.
+     *
+     * <p>TS 24.229 5.1.1.2.2 has a REGISTER that is protected by a
+     * security association carry the protected server port in the Via
+     * sent-by, and 5.1.2A.1.1 says the same of every other request. The
+     * reference stack does exactly that --
+     * {@code SipClientTransport::FormViaHeader} writes the near-end port,
+     * which is port-s once the SA exists -- and adds {@code rport} only
+     * on the unprotected port.
+     *
+     * <p>joan wrote the protected CLIENT port, the one the datagram
+     * leaves from, with {@code rport}. T-Mobile's P-CSCF answers on the
+     * server port regardless (docs/HANDOFF-2026-08-28.md: "answers on the
+     * UE's protected server port, not the client port the request went
+     * out from"), which is why it never showed. A P-CSCF that addresses
+     * its reply from the Via instead has no security association from
+     * its client port to ours, so the reply could not be sent. That is
+     * a reading, not a measurement: what was measured on SK Telecom
+     * (2026-12-14) is that the protected REGISTER drew no packet back at
+     * all, with aes-cbc, with null and with des-ede3-cbc alike, and this
+     * is the one thing in that request a stock handset writes
+     * differently.
+     *
+     * <p>Per carrier for now, because it changes what two working
+     * networks are sent; to try it anywhere:
+     * {@code adb shell settings put global joan_via_server_port 0|1}.
+     */
+    static boolean viaServerPortPolicy(String mcc, int override) {
+        if (override == 1) {
+            return true;
+        }
+        if (override == 0) {
+            return false;
+        }
+        return "450".equals(mcc);
+    }
+
+    static void setViaServerPort(boolean on) {
+        sViaServerPort = on;
+    }
+
+    static boolean viaServerPort() {
+        return sViaServerPort;
+    }
+
+    /**
+     * Whether a request is sent under a security association. One that
+     * is carries the agreement it was made under, and one that is not
+     * has none to carry, so the Security-Verify value says which without
+     * any state being kept: a registration made on the digest alone uses
+     * the same two ports and must keep writing the one it sends from.
+     */
+    static boolean underSa(String secVerify) {
+        return secVerify != null && !secVerify.isEmpty();
+    }
+
+    static boolean underSa(Challenge ch) {
+        return ch != null && underSa(ch.secServer);
+    }
+
+    /**
+     * The sent-by port of a locally built Via: the protected server port
+     * under an association where the carrier wants it, and otherwise the
+     * port the request leaves from.
+     */
+    static int viaSentByPort(Id id, boolean underSa) {
+        return (sViaServerPort && underSa) ? id.contactPort : id.viaPort;
+    }
+
+    /** What ends a locally built Via: rport on the unprotected port only. */
+    static String viaTail(Id id, boolean underSa) {
+        return (sViaServerPort && underSa && id.contactPort != id.viaPort)
+                ? "\r\n" : ";rport\r\n";
     }
 
     /**
@@ -1303,6 +1850,20 @@ final class JoanSipBuilder {
              * leak to another carrier. */
             return false;
         }
+        /* A rule chosen for this network (regTransportPolicy) or by a
+         * tester, ahead of the platform policy: the platform reports
+         * DYNAMIC_UDP_TCP here and would hand a 1300-byte REGISTER to
+         * TCP on a network whose own profile says 4096. */
+        int reg = sRegTransport;
+        if (reg == REG_TRANSPORT_UDP) {
+            return false;
+        }
+        if (reg == REG_TRANSPORT_TCP) {
+            return true;
+        }
+        if (reg == REG_TRANSPORT_CRITERION) {
+            return messageLen > carrierTcpCriterion(mcc, mnc, ipv6);
+        }
         /* The platform's own transport policy, a public carrier key, and
          * therefore tier 1. DYNAMIC_UDP_TCP -- what this handset reports
          * -- is the only value that consults a length criterion at all.
@@ -1775,8 +2336,8 @@ final class JoanSipBuilder {
         a.append("REGISTER ").append(requestUri).append(" SIP/2.0\r\n");
         a.append("Via: SIP/2.0/").append(tcp ? "TCP" : "UDP").append(' ')
                 .append(viaHost).append(':')
-                .append(id.viaPort).append(";branch=").append(txn.branch)
-                .append(";rport\r\n");
+                .append(viaSentByPort(id, underSa(ch))).append(";branch=")
+                .append(txn.branch).append(viaTail(id, underSa(ch)));
         a.append("Max-Forwards: 70\r\n");
         if (sRouteInReg && sPcscfRoute != null) {
             a.append("Route: ").append(sPcscfRoute).append("\r\n");
@@ -1796,7 +2357,7 @@ final class JoanSipBuilder {
                 .append("\r\n");
         a.append("Expires: ").append(registerExpires()).append("\r\n");
         a.append("Allow: ").append(allow()).append("\r\n");
-        if (sSendUa) {
+        if (sendUserAgent()) {
             a.append("User-Agent: ").append(userAgent()).append("\r\n");
         }
         /* One row per option tag, which is how FormHeaders adds them:
@@ -1805,13 +2366,18 @@ final class JoanSipBuilder {
          * sends it, and it is kept because a registrar that inserts a
          * Path header is entitled to know we understand one. */
         a.append("Supported: path\r\n");
-        a.append("Supported: sec-agree\r\n");
+        if (sSecAgreeOffer) {
+            a.append("Supported: sec-agree\r\n");
+        }
         if (sSupportsGruu) {
             a.append("Supported: gruu\r\n");
         }
-        a.append("Require: sec-agree\r\n");
-        a.append("Proxy-Require: sec-agree\r\n");
-        appendSecAgree(a, "Security-Client", securityClientValue(txn.mine));
+        if (sSecAgreeOffer) {
+            a.append("Require: sec-agree\r\n");
+            a.append("Proxy-Require: sec-agree\r\n");
+            appendSecAgree(a, "Security-Client",
+                    securityClientValue(txn.mine));
+        }
         a.append("P-Access-Network-Info: ").append(pani).append("\r\n");
         /* No P-Preferred-Identity here.
          *
@@ -2874,7 +3440,7 @@ final class JoanSipBuilder {
                 keep.add(c);
             }
         }
-        if (!havePcmu) {
+        if (!havePcmu && (sPcmuFloor || keep.isEmpty())) {
             for (Capability c : CAPABILITIES) {
                 if ("PCMU".equalsIgnoreCase(c.name)) {
                     keep.add(c);
@@ -2883,6 +3449,83 @@ final class JoanSipBuilder {
             }
         }
         sProfile = java.util.Collections.unmodifiableList(keep);
+    }
+
+    /* Whether G.711 is added under a carrier list that does not name it.
+     * It is, unless the bench asks for the carrier's table and nothing
+     * else: a Korean network's own table (TTAK.KO-06.0357, and the stock
+     * profiles read out of LG's and Samsung's firmware) has no G.711 in
+     * it. An offer is never left empty either way. */
+    private static volatile boolean sPcmuFloor = true;
+
+    static void setPcmuFloor(boolean on) {
+        if (sPcmuFloor != on) {
+            sPcmuFloor = on;
+            recomputeProfile();
+        }
+    }
+
+    /**
+     * Whose codec table the offer follows when both exist.
+     *
+     * <p>The platform's carrier config is never silent: AOSP's defaults
+     * fill it with 97/98 for AMR-WB, 99/100 for AMR and 101/102 for
+     * telephone-event on every network that publishes nothing of its
+     * own. So "use the stock-derived table when carrier config says
+     * nothing" never happened, and a Korean network was offered numbers
+     * that mean other codecs in its own table: SK Telecom's fixed table
+     * has AMR on 98, AMR-WB on 100 and the 8 kHz telephone-event on 101.
+     * An answerer that reads {@code a=rtpmap} does not care; one that
+     * leans on its table does, and three independent readings of that
+     * table agree (LG's stock profile, Samsung's, and the values people
+     * write into a Pixel's modem to make it work there).
+     *
+     * <p>0 the platform's config first (what joan did everywhere), 1 the
+     * stock-derived table first, 2 that table and nothing added to it.
+     * {@code adb shell settings put global joan_codec_source 0..2}
+     */
+    static final int CODEC_SRC_PLATFORM = 0;
+    static final int CODEC_SRC_PROFILE = 1;
+    static final int CODEC_SRC_PROFILE_ONLY = 2;
+
+    static int codecSourcePolicy(String mcc, int override) {
+        if (override >= CODEC_SRC_PLATFORM
+                && override <= CODEC_SRC_PROFILE_ONLY) {
+            return override;
+        }
+        return "450".equals(mcc) ? CODEC_SRC_PROFILE : CODEC_SRC_PLATFORM;
+    }
+
+    /**
+     * {@code want}, unless a codec in the list (or {@code taken}) already
+     * has that number; then the next free dynamic one. A list that comes
+     * without telephone-event types must not end up with a tone event on
+     * the number it gave a speech codec.
+     */
+    static int freePayloadType(int want, java.util.List<Capability> codecs,
+                               int taken) {
+        int pt = want;
+        for (int tries = 0; tries < 32; tries++) {
+            boolean used = pt == taken;
+            if (!used && codecs != null) {
+                for (Capability c : codecs) {
+                    if (c.offerPt == pt) {
+                        used = true;
+                        break;
+                    }
+                }
+            }
+            if (!used) {
+                return pt;
+            }
+            pt = pt >= 127 ? 96 : pt + 1;
+        }
+        return want;
+    }
+
+    /** The telephone-event payload type on offer at that clock rate. */
+    static int telephoneEventPt(boolean wideband) {
+        return wideband ? sTeWbPt : sTeNbPt;
     }
 
     /**
@@ -2903,8 +3546,11 @@ final class JoanSipBuilder {
          * codecs but no telephone-event types would otherwise inherit the
          * previous carrier's numbers on a SIM swap, and nothing in the
          * offer would show where they came from. */
-        sTeWbPt = teWbPt > 0 ? teWbPt : TE_PT_WB;
-        sTeNbPt = teNbPt > 0 ? teNbPt : TE_PT_NB;
+        int wb = teWbPt > 0 ? teWbPt
+                : freePayloadType(TE_PT_WB, sCarrier, 0);
+        sTeWbPt = wb;
+        sTeNbPt = teNbPt > 0 ? teNbPt
+                : freePayloadType(TE_PT_NB, sCarrier, wb);
         recomputeProfile();
     }
 
@@ -3458,8 +4104,8 @@ final class JoanSipBuilder {
         StringBuilder a = new StringBuilder(1800);
         a.append("INVITE ").append(dest).append(" SIP/2.0\r\n");
         a.append("Via: SIP/2.0/").append(requestViaTransport()).append(' ').append(host).append(':')
-                .append(id.viaPort).append(";branch=").append(dlg.branch)
-                .append(";rport\r\n");
+                .append(viaSentByPort(id, underSa(secVerify))).append(";branch=")
+                .append(dlg.branch).append(viaTail(id, underSa(secVerify)));
         a.append("Max-Forwards: 70\r\n");
         if (route != null && !route.isEmpty()) {
             a.append("Route: ").append(route).append("\r\n");
@@ -3474,6 +4120,14 @@ final class JoanSipBuilder {
                 .append(host).append(':').append(id.contactPort)
                 .append(">;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";audio\r\n");
         a.append("P-Preferred-Identity: <").append(aor).append(">\r\n");
+        final int extras = sInviteExtras;
+        if ((extras & INV_PREFERRED_SERVICE) != 0) {
+            /* TS 24.173 5.1: which communication service this is. The
+             * same ICSI the Contact and Accept-Contact already carry,
+             * said in the header the S-CSCF asserts a service from. */
+            a.append("P-Preferred-Service: "
+                    + "urn:urn-7:3gpp-service.ims.icsi.mmtel\r\n");
+        }
         /* TS 24.229 5.1.3.1: a UE requesting originating identification
          * restriction sends Privacy: id and leaves P-Preferred-Identity
          * alone. The identity is what the network bills and asserts on;
@@ -3490,17 +4144,36 @@ final class JoanSipBuilder {
         }
         a.append("P-Access-Network-Info: ").append(pani).append("\r\n");
         a.append("Allow: ").append(allow()).append("\r\n");
-        if (sSendUa) {
+        if (sendUserAgent()) {
             a.append("User-Agent: ").append(userAgent()).append("\r\n");
         }
-        if (requireSecAgree) {
+        /* Only where there is an agreement to require. A registration
+         * made without an SA has no Security-Verify to send, and a
+         * Require for an extension the P-CSCF never agreed to invites a
+         * 420. */
+        if (requireSecAgree && secVerify != null && !secVerify.isEmpty()) {
             a.append("Require: sec-agree\r\n");
             a.append("Proxy-Require: sec-agree\r\n");
         }
         if (secVerify != null && !secVerify.isEmpty()) {
             appendSecAgree(a, "Security-Verify", secVerify);
         }
-        a.append("Accept-Contact: *;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"\r\n");
+        a.append("Accept-Contact: *;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"");
+        if ((extras & INV_ACCEPT_CONTACT_EXPLICIT) != 0) {
+            a.append(";require;explicit");
+        }
+        a.append("\r\n");
+        if ((extras & INV_EARLY_MEDIA) != 0) {
+            a.append("P-Early-Media: supported\r\n");
+        }
+        if ((extras & INV_ACCEPT) != 0) {
+            /* Also what lets a core put its reason in a 380: the 3GPP
+             * body is sent to a UE that says it reads one. */
+            a.append("Accept: application/sdp, application/3gpp-ims+xml\r\n");
+        }
+        if (sInvite100rel) {
+            a.append("Supported: 100rel\r\n");
+        }
         a.append(sessionTimerOfferHeaders());
         a.append("Content-Type: application/sdp\r\n");
         a.append("Content-Length: ").append(sdp.length()).append("\r\n\r\n");
@@ -3607,8 +4280,10 @@ final class JoanSipBuilder {
         StringBuilder a = new StringBuilder(1000);
         a.append("MESSAGE ").append(target).append(" SIP/2.0\r\n");
         a.append("Via: SIP/2.0/").append(requestViaTransport()).append(' ')
-                .append(host).append(':').append(id.viaPort)
-                .append(";branch=").append(dlg.branch).append(";rport\r\n");
+                .append(host).append(':')
+                .append(viaSentByPort(id, underSa(secVerify)))
+                .append(";branch=").append(dlg.branch)
+                .append(viaTail(id, underSa(secVerify)));
         a.append("Max-Forwards: 70\r\n");
         if (route != null && !route.isEmpty()) {
             a.append("Route: ").append(route).append("\r\n");
@@ -3621,7 +4296,7 @@ final class JoanSipBuilder {
         a.append("P-Preferred-Identity: <").append(aor).append(">\r\n");
         a.append("P-Access-Network-Info: ").append(pani).append("\r\n");
         a.append("Allow: ").append(allow()).append("\r\n");
-        if (sSendUa) {
+        if (sendUserAgent()) {
             a.append("User-Agent: ").append(userAgent()).append("\r\n");
         }
         if (secVerify != null && !secVerify.isEmpty()) {
@@ -3995,8 +4670,8 @@ final class JoanSipBuilder {
         a.append(method).append(' ').append(target).append(" SIP/2.0\r\n");
         a.append("Via: SIP/2.0/").append(requestViaTransport()).append(' ')
                 .append(host).append(':')
-                .append(id.viaPort).append(";branch=").append(branch)
-                .append(";rport\r\n");
+                .append(viaSentByPort(id, underSa(secVerify))).append(";branch=")
+                .append(branch).append(viaTail(id, underSa(secVerify)));
         a.append("Max-Forwards: 70\r\n");
         if (route != null && !route.isEmpty()) {
             a.append("Route: ").append(route).append("\r\n");

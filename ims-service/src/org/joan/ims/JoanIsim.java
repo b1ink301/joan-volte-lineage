@@ -150,4 +150,233 @@ final class JoanIsim {
         }
         return out;
     }
+
+    /** Most public identities one registration cycle will offer. */
+    static final int IMPU_LADDER_MAX = 4;
+
+    /** The label an operator puts in front of its emergency-only host. */
+    private static final String EMERGENCY_LABEL = "sos.";
+
+    /** The user part of a SIP URI, or null when it has none. */
+    static String sipUser(String uri) {
+        if (uri == null || uri.length() < 5
+                || !uri.regionMatches(true, 0, "sip:", 0, 4)) {
+            return null;
+        }
+        int at = uri.indexOf('@');
+        if (at <= 4) {
+            return null;
+        }
+        return uri.substring(4, at);
+    }
+
+    /** The host of a SIP URI, lower-cased, or null when it has none. */
+    static String sipHost(String uri) {
+        if (sipUser(uri) == null) {
+            return null;
+        }
+        int from = uri.indexOf('@') + 1;
+        int end = uri.length();
+        for (int i = from; i < uri.length(); i++) {
+            char c = uri.charAt(i);
+            if (c == ':' || c == ';' || c == '?') {
+                end = i;
+                break;
+            }
+        }
+        if (end <= from) {
+            return null;
+        }
+        String host = uri.substring(from, end).toLowerCase(java.util.Locale.ROOT);
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '.' || c == '-';
+            if (!ok) {
+                return null;
+            }
+        }
+        return host;
+    }
+
+    /**
+     * Whether a card record can stand in a REGISTER's To and From: a SIP
+     * URI with a user and a host, and nothing that could end the header
+     * line it is written into. A tel URI is a public identity too, but
+     * not one a registration is addressed to.
+     */
+    static boolean registrable(String uri) {
+        if (uri == null || uri.length() > 255 || sipHost(uri) == null) {
+            return false;
+        }
+        for (int i = 0; i < uri.length(); i++) {
+            char c = uri.charAt(i);
+            if (c <= 0x20 || c > 0x7e || c == '<' || c == '>' || c == '"') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Whether a host is the emergency-only one ({@code sos.<home>}). */
+    static boolean emergencyHost(String host) {
+        return host != null && host.startsWith(EMERGENCY_LABEL)
+                && host.length() > EMERGENCY_LABEL.length();
+    }
+
+    private static void addOnce(List<String> out, String uri) {
+        for (String have : out) {
+            if (have.equalsIgnoreCase(uri)) {
+                return;
+            }
+        }
+        out.add(uri);
+    }
+
+    /**
+     * The card's public identities in the order an ordinary registration
+     * should offer them.
+     *
+     * <p>TS 31.103 gives the first EF_IMPU record two jobs: it is the
+     * identity an emergency registration uses, and the default when no
+     * other record is selected. On a card whose operator keeps a
+     * separate emergency host those two pull apart: the first record
+     * names that host, and an ordinary registration needs another
+     * identity. LG U+ is such an operator: the first
+     * record names {@code sos.lte-lguplus.co.kr}, and a REGISTER
+     * addressed to it is answered 403 with "NOT FOUND HOSTNAME FOR PUID"
+     * (2026-12-15, both P-CSCFs, every attempt). Taking record one for
+     * everything was right for every card met before that one and wrong
+     * for it.
+     *
+     * <p>So: ordinary identities first, in the card's own order; then
+     * the emergency identity's user at the host without its label, and
+     * at the home domain, for a card that lists nothing else; then the
+     * emergency identity as written, which is what used to be sent. A
+     * card with no emergency host comes out in exactly the order it went
+     * in, so nothing changes for the networks that already register.
+     *
+     * @param card   EF_IMPU, in record order
+     * @param domain EF_DOMAIN, or null
+     */
+    static List<String> impuLadder(List<String> card, String domain) {
+        List<String> out = new ArrayList<>();
+        if (card == null || card.isEmpty()) {
+            return out;
+        }
+        String home = domain == null ? ""
+                : domain.trim().toLowerCase(java.util.Locale.ROOT);
+        for (String u : card) {
+            if (registrable(u) && !emergencyHost(sipHost(u))) {
+                addOnce(out, u);
+            }
+        }
+        for (String u : card) {
+            if (!registrable(u) || !emergencyHost(sipHost(u))) {
+                continue;
+            }
+            String plain = sipHost(u).substring(EMERGENCY_LABEL.length());
+            addOnce(out, "sip:" + sipUser(u) + "@" + plain);
+            if (!home.isEmpty() && !home.equals(plain)) {
+                addOnce(out, "sip:" + sipUser(u) + "@" + home);
+            }
+        }
+        for (String u : card) {
+            if (registrable(u)) {
+                addOnce(out, u);
+            }
+        }
+        if (out.isEmpty()) {
+            /* Nothing a REGISTER can be addressed to. Hand back what the
+             * card listed first, which is what was sent before there was
+             * a choice, rather than turn "odd" into "nothing". */
+            String first = card.get(0);
+            if (first != null && !first.trim().isEmpty()) {
+                out.add(first.trim());
+            }
+        }
+        while (out.size() > IMPU_LADDER_MAX) {
+            out.remove(out.size() - 1);
+        }
+        return out;
+    }
+
+    /**
+     * What a public identity looks like, without saying whose it is: the
+     * scheme, how the user part is written, and the host relative to the
+     * home domain. The user part is a subscriber's number and is never
+     * written to a trace; the host is the operator's name and is what a
+     * refused registration is usually arguing about.
+     */
+    static String impuShape(String uri, String domain) {
+        if (uri == null || uri.isEmpty()) {
+            return "none";
+        }
+        int colon = uri.indexOf(':');
+        if (colon <= 0 || colon > 4) {
+            return "other";
+        }
+        String scheme = uri.substring(0, colon).toLowerCase(java.util.Locale.ROOT);
+        for (int i = 0; i < scheme.length(); i++) {
+            char c = scheme.charAt(i);
+            if (c < 'a' || c > 'z') {
+                return "other"; // not a scheme: say nothing of what it is
+            }
+        }
+        int at = uri.indexOf('@');
+        String user = at > colon ? uri.substring(colon + 1, at)
+                : uri.substring(colon + 1);
+        int semi = user.indexOf(';');
+        if (semi >= 0) {
+            user = user.substring(0, semi);
+        }
+        boolean plus = user.startsWith("+");
+        String digits = plus ? user.substring(1) : user;
+        boolean numeric = !digits.isEmpty();
+        for (int i = 0; i < digits.length() && numeric; i++) {
+            char c = digits.charAt(i);
+            numeric = c >= '0' && c <= '9';
+        }
+        String who = numeric ? (plus ? "+" : "d") + digits.length() : "x";
+        if (at < 0) {
+            return scheme + ":" + who;
+        }
+        String host = sipHost(uri);
+        String home = domain == null ? ""
+                : domain.trim().toLowerCase(java.util.Locale.ROOT);
+        String where;
+        if (host == null) {
+            where = "x";
+        } else if (!home.isEmpty() && host.equals(home)) {
+            where = "home";
+        } else if (!home.isEmpty() && host.equals(EMERGENCY_LABEL + home)) {
+            where = "sos.home";
+        } else {
+            where = host.length() <= 64 && !longNumber(host) ? host : "x";
+        }
+        return scheme + ":" + who + "@" + where;
+    }
+
+    /** Whether a string carries a run of digits long enough to be a number. */
+    private static boolean longNumber(String s) {
+        int run = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            run = (c >= '0' && c <= '9') ? run + 1 : 0;
+            if (run >= 6) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a registration attempt ended with the registrar refusing
+     * the identity it was addressed to, on the unprotected REGISTER --
+     * the two answers a different public identity can change.
+     */
+    static boolean impuRefused(String result) {
+        return result != null && (result.contains("reg1=403 ")
+                || result.contains("reg1=404 "));
+    }
 }

@@ -145,6 +145,16 @@ public final class JoanCarrierProfile {
     public final boolean xcapTls;
     public final String xcapPdn;
     public final String utControl;
+    /**
+     * The telephone-event payload types of the carrier's own table, per
+     * clock rate; 0 when the profile names none. They belong with
+     * {@link #codecs}: a table's speech numbers and its tone numbers are
+     * chosen together, and taking one without the other puts a tone
+     * event on a number the table gave to speech (SK Telecom has AMR-WB
+     * on 100, which is joan's default for the 16 kHz event).
+     */
+    public final int teWbPt;
+    public final int teNbPt;
     public final String srcKey;
 
     private static volatile JoanCarrierProfile sCached;
@@ -171,6 +181,7 @@ public final class JoanCarrierProfile {
                                String xcapServer, int xcapPort,
                                boolean xcapTls, String xcapPdn,
                                String utControl,
+                               int teWbPt, int teNbPt,
                                String srcKey) {
         this.confUri = confUri;
         this.referSub = referSub;
@@ -208,6 +219,8 @@ public final class JoanCarrierProfile {
         this.xcapTls = xcapTls;
         this.xcapPdn = xcapPdn;
         this.utControl = utControl;
+        this.teWbPt = teWbPt;
+        this.teNbPt = teNbPt;
         this.srcKey = srcKey;
     }
 
@@ -253,6 +266,28 @@ public final class JoanCarrierProfile {
         return out;
     }
 
+    /**
+     * The table's telephone-event payload type at {@code rate}, or 0.
+     * Dynamic numbers only, for the reason {@link #parseCodecs} gives.
+     */
+    private static int parseTelephoneEvent(org.json.JSONArray arr, int rate) {
+        if (arr == null) {
+            return 0;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject c = arr.optJSONObject(i);
+            if (c == null || !"telephone-event".equalsIgnoreCase(
+                    c.optString("type")) || c.optInt("rate", -1) != rate) {
+                continue;
+            }
+            int pt = c.optInt("pt", -1);
+            if (pt >= 96 && pt <= 127) {
+                return pt;
+            }
+        }
+        return 0;
+    }
+
     /** 3GPP defaults when nothing better is known. */
     static JoanCarrierProfile defaults(String mcc, String mnc) {
         String factory = String.format(
@@ -261,7 +296,7 @@ public final class JoanCarrierProfile {
         return new JoanCarrierProfile(factory, true, true, false,
                 2, 1, true, 183, -1, 0, 0, 0, null, 0, true, -1, true,
                 false, false, DEFAULT_IPSEC_PORT_INTERVAL, 0, 1, 2, 0,
-                0, 0, null, "", 0, false, "", "", "3gpp-default");
+                0, 0, null, "", 0, false, "", "", 0, 0, "3gpp-default");
     }
 
     /**
@@ -504,6 +539,8 @@ public final class JoanCarrierProfile {
                         o.optBoolean("xcap_tls", false),
                         o.optString("xcap_pdn", ""),
                         o.optString("ut_control_preference", ""),
+                        parseTelephoneEvent(o.optJSONArray("codecs"), 16000),
+                        parseTelephoneEvent(o.optJSONArray("codecs"), 8000),
                         key);
             }
         } catch (Throwable t) {

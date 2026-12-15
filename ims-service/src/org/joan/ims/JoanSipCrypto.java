@@ -55,9 +55,90 @@ final class JoanSipCrypto {
      * on a tie.
      */
     private static volatile int sAlgMask = -1;
+    private static volatile int sCarrierMask = -1;
+    private static volatile int sOverrideMask = -1;
+    /**
+     * Bench experiment, not a feature: offer des-ede3-cbc and nothing
+     * else, as the Korean stock profiles do, and build the SAs with
+     * AES-CBC as placeholders. Android cannot make a 3DES SA, so someone
+     * with a root shell replaces the four kernel states with 3DES ones
+     * before the protected REGISTER goes out (doc-ko/11). Without that
+     * replacement a registration in this mode cannot succeed.
+     */
+    private static volatile boolean sLab3des;
+
+    static void setLab3des(boolean on) {
+        sLab3des = on;
+    }
+
+    static boolean lab3des() {
+        return sLab3des;
+    }
+
+    /** How long the 3DES bench mode holds the SAs before REGISTER. */
+    static final int LAB3DES_WAIT_DEFAULT_MS = 5000;
+    private static volatile int sLab3desWaitMs = LAB3DES_WAIT_DEFAULT_MS;
+
+    /**
+     * The hold, 300 ms to 10 s. The first run of the experiment held for
+     * five seconds, and the protected REGISTER it was holding for left
+     * nine seconds after the challenge; a shorter hold answers whether
+     * that delay, rather than the cipher, was what went unanswered.
+     */
+    static void setLab3desWaitMs(int ms) {
+        sLab3desWaitMs = (ms >= 300 && ms <= 10000)
+                ? ms : LAB3DES_WAIT_DEFAULT_MS;
+    }
+
+    static int lab3desWaitMs() {
+        return sLab3desWaitMs;
+    }
+
+    /**
+     * A carrier mask reduced to what an Android SA can be.
+     *
+     * <p>The three Korean profiles declare hmac-sha-1-96 with
+     * des-ede3-cbc and nothing else (0x40002), and
+     * {@code IpSecAlgorithm} has no 3DES. Such a mask used to fall
+     * through to the full four-row offer, which is not what those
+     * networks were asked by any handset they tested, and puts both
+     * REGISTERs past one MTU on a bearer where they travel by UDP. The
+     * nearest offer that can be honoured is the same integrity algorithm
+     * with aes-cbc in the cipher's place: one row, as stock sends one.
+     * SK Telecom selects it when it is the only row (2026-12-14).
+     *
+     * <p>A mask that names aes-cbc or null already is returned as it is.
+     */
+    static int implementable(int algs) {
+        if (algs >= 0 && (algs & 0x30000) == 0 && (algs & 0x40000) != 0) {
+            return (algs & 0xffff) | 0x10000;
+        }
+        return algs;
+    }
 
     static void setOfferMask(int algs) {
-        sAlgMask = algs;
+        sCarrierMask = implementable(algs);
+        sAlgMask = sOverrideMask >= 0 ? sOverrideMask : sCarrierMask;
+    }
+
+    /**
+     * A mask of the tester's choosing, over the carrier's. Same bits.
+     *
+     * <p>What it is for: every row offered is repeated in the protected
+     * REGISTER, about 145 bytes each, and four of them put that request
+     * past one MTU. Offering the one row a network is known to pick
+     * (0x10002: hmac-sha-1-96 with aes-cbc) brings it back under.
+     *
+     * @param algs the mask, or a negative value to go back to the
+     *             carrier's
+     */
+    static void setOfferOverride(int algs) {
+        sOverrideMask = algs;
+        sAlgMask = algs >= 0 ? algs : sCarrierMask;
+    }
+
+    static int offerOverride() {
+        return sOverrideMask;
     }
 
     static int offerMask() {
@@ -65,6 +146,9 @@ final class JoanSipCrypto {
     }
 
     static boolean algOffered(String alg) {
+        if (sLab3des) {
+            return norm(alg).equals(ALG_SHA1_96);
+        }
         if (sAlgMask < 0) {
             return true;
         }
@@ -76,6 +160,9 @@ final class JoanSipCrypto {
     }
 
     static boolean ealgOffered(String ealg) {
+        if (sLab3des) {
+            return norm(ealg).equals(EALG_3DES);
+        }
         if (sAlgMask < 0) {
             return true;
         }
@@ -256,6 +343,14 @@ final class JoanSipCrypto {
             return new EspKeys(a, EALG_NULL, authKey, 96, androidAuth,
                     null, null);
         }
+        if (sLab3des && e.equals(EALG_3DES)) {
+            /* Placeholder: AES-CBC keyed with CK, so the SA exists and
+             * carries the two keys the replacement is derived from. */
+            byte[] enc = new byte[16];
+            System.arraycopy(ck, 0, enc, 0, 16);
+            return new EspKeys(a, EALG_AES_CBC, authKey, 96, androidAuth,
+                    enc, "cbc(aes)");
+        }
         if (e.equals(EALG_3DES) || e.equals("3des-cbc") || e.equals("3des")) {
             /* IpSecManager has no 3DES. Rel-12 deprecated it anyway. */
             throw new IllegalArgumentException("unsupported ealg " + ealg
@@ -279,6 +374,9 @@ final class JoanSipCrypto {
         String e = norm(ealg);
         if (e.isEmpty()) {
             e = EALG_NULL;
+        }
+        if (sLab3des && e.equals(EALG_3DES)) {
+            return true;
         }
         return e.equals(EALG_AES_CBC) || e.equals("aes")
                 || e.equals(EALG_NULL) || e.equals("cipher_null");
