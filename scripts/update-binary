@@ -581,6 +581,29 @@ ui_print "Installing ImsService priv-app"
 copy_file "$TMP/app/joan-ims.apk" "$SYS/priv-app/JoanIms/JoanIms.apk" 644 u:object_r:system_file:s0
 # From here until the install completes, an abort removes it again.
 ROLLBACK_APK="$SYS/priv-app/JoanIms"
+# Date the apk after anything Android has cached about it.
+#
+# A recovery with no clock writes files dated 1970. Android keeps a parsed
+# copy of every system package and trusts it for as long as the apk is
+# OLDER than that copy, so an apk dated 1970 is never read again: the new
+# code runs, but the system goes on believing the manifest of the first
+# install. Measured on the V50, 2026-12-15: build kr10 (versionCode 95)
+# running, the package manager reporting versionCode 85 from 2026-12-11,
+# and two permissions added since then never granted.
+#
+# A fixed date ahead of any clock the handset will show makes the apk
+# newer than every cached copy, so each install is read. Not fatal: an
+# install that cannot be dated is the install we had before.
+APK_STAMP=2145916800   # 2038-01-01 00:00:00 UTC
+if touch -d "@$APK_STAMP" "$SYS/priv-app/JoanIms/JoanIms.apk" 2>/dev/null \
+    || touch -t 203801010000 "$SYS/priv-app/JoanIms/JoanIms.apk" 2>/dev/null; then
+  touch -d "@$APK_STAMP" "$SYS/priv-app/JoanIms" 2>/dev/null \
+    || touch -t 203801010000 "$SYS/priv-app/JoanIms" 2>/dev/null || true
+  echo "apk dated $(ls -l "$SYS/priv-app/JoanIms/JoanIms.apk" 2>/dev/null)" >> "$LOG" 2>/dev/null
+else
+  ui_print "note: could not date the apk; a changed manifest may not be read"
+  echo "apk date: touch failed" >> "$LOG" 2>/dev/null
+fi
 # The runtime permission behind utran-cell-id-3gpp. This is a DIFFERENT
 # mechanism from the file above: privapp-permissions allowlists
 # signature|privileged permissions and does nothing for a dangerous
