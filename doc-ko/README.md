@@ -34,6 +34,22 @@
 
 변경 사항은 `v50-korea` 브랜치에 있으며, 포크 저장소 [b1ink301/joan-volte-lineage](https://github.com/b1ink301/joan-volte-lineage)에 올렸습니다. 원본 저장소에는 PR을 보내지 않았습니다.
 
+## 빌드와 릴리즈 (CI)
+
+`.github/workflows/release.yml`이 GitHub Actions에서 `scripts/pack-zip.sh`와
+`scripts/pack-cleanup-zip.sh`를 실행합니다. 로컬에서 스크립트를 돌릴 필요가 없습니다.
+
+- **PR·push**: 호스트 테스트, APK 빌드, 리커버리 zip 생성. 결과는 Actions의 artifact로 남습니다.
+- **릴리즈**: `ims-service/AndroidManifest.xml`의 `versionName`(과 `versionCode`)을 올려
+  `v50-korea`에 push하면 `v<versionName>` 태그로 릴리즈가 만들어지고
+  `joan-volte-recovery.zip`, `joan-volte-uninstall.zip`, `MD5SUMS`, `SHA256SUMS`가 첨부됩니다.
+  같은 versionName의 릴리즈가 이미 있으면 빌드만 하고 넘어갑니다.
+  Actions 탭의 **Run workflow**로 수동 실행도 됩니다.
+- **서명 키**: 기기에 이미 설치된 빌드와 같은 키로 서명해야 업데이트가 됩니다.
+  로컬 `ims-service/build/keystore/joan-dev.jks`를 base64로 저장소 Secret
+  `JOAN_KEYSTORE_B64`에 넣어 두었습니다. Secret이 없으면 릴리즈 단계는 실패합니다.
+  키를 바꿨다면 `base64 -i ims-service/build/keystore/joan-dev.jks | gh secret set JOAN_KEYSTORE_B64`로 갱신합니다.
+
 ## 문서 목록
 
 | 문서 | 내용 |

@@ -1,0 +1,135 @@
+# Build the recovery zips and publish a GitHub release.
+#
+# - Pull request / push: run the host tests and build the zips (artifact only).
+# - Push to v50-korea (or manual run): if no release exists yet for the
+#   versionName in ims-service/AndroidManifest.xml, create one tagged
+#   v<versionName> with the zips attached. Bumping versionName is therefore
+#   the release trigger; pushing without a bump only rebuilds.
+#
+# Signing: the APKs must be signed with the same key as the build already on
+# the device, or the package manager rejects the update. The key comes from
+# the JOAN_KEYSTORE_B64 secret (base64 of ims-service/build/keystore/joan-dev.jks).
+# Without the secret, pack-zip.sh generates a throwaway key; that is fine
+# for PR builds, and the release step refuses to run in that case.
+name: build-release
+
+on:
+  push:
+    branches: [v50-korea]
+    paths-ignore:
+      - 'doc-ko/**'
+      - 'docs/**'
+      - '**/*.md'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_PLATFORM: android-36
+      ANDROID_BUILD_TOOLS: 36.0.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS" > /dev/null
+          echo "ANDROID_SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+      - name: Restore signing key
+        env:
+          JOAN_KEYSTORE_B64: ${{ secrets.JOAN_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$JOAN_KEYSTORE_B64" ]; then
+            mkdir -p ims-service/build/keystore
+            echo "$JOAN_KEYSTORE_B64" | base64 -d > ims-service/build/keystore/joan-dev.jks
+            echo "SIGNED_WITH_RELEASE_KEY=1" >> "$GITHUB_ENV"
+            keytool -list -keystore ims-service/build/keystore/joan-dev.jks \
+              -storepass joanims | grep -i 'SHA-256' || true
+          else
+            echo "::warning::JOAN_KEYSTORE_B64 not set; building with a throwaway key"
+          fi
+
+      - name: Read version
+        id: ver
+        run: |
+          name=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' ims-service/AndroidManifest.xml)
+          code=$(sed -n 's/.*android:versionCode="\([^"]*\)".*/\1/p' ims-service/AndroidManifest.xml)
+          [ -n "$name" ] || { echo "versionName not found"; exit 1; }
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "tag=v$name" >> "$GITHUB_OUTPUT"
+
+      - name: Build (host tests + APKs + recovery zip)
+        run: ./scripts/pack-zip.sh
+
+      - name: Build uninstaller zip
+        run: ./scripts/pack-cleanup-zip.sh
+
+      - name: Checksums
+        run: |
+          cd out
+          md5sum joan-volte-recovery.zip joan-volte-uninstall.zip > MD5SUMS
+          sha256sum joan-volte-recovery.zip joan-volte-uninstall.zip > SHA256SUMS
+          cat MD5SUMS SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joan-volte-${{ steps.ver.outputs.name }}
+          path: |
+            out/joan-volte-recovery.zip
+            out/joan-volte-uninstall.zip
+            out/MD5SUMS
+            out/SHA256SUMS
+
+      - name: Publish release (new versionName only)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/v50-korea'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VNAME: ${{ steps.ver.outputs.name }}
+          VCODE: ${{ steps.ver.outputs.code }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists; bump versionName to publish a new one."
+            exit 0
+          fi
+          if [ "${SIGNED_WITH_RELEASE_KEY:-}" != "1" ]; then
+            echo "::error::JOAN_KEYSTORE_B64 secret is missing; refusing to publish a release signed with a throwaway key."
+            exit 1
+          fi
+          prev=$(gh release list --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          {
+            echo "## JoanIms $VNAME (versionCode $VCODE)"
+            echo
+            echo "- \`joan-volte-recovery.zip\`: 리커버리에서 설치"
+            echo "- \`joan-volte-uninstall.zip\`: 제거용"
+            echo
+            echo '```'
+            cat out/MD5SUMS
+            echo '```'
+            echo
+            echo "빌드 커밋: ${GITHUB_SHA}"
+          } > notes.md
+          args=(--target "$GITHUB_SHA" --title "$VNAME" --notes-file notes.md --prerelease --generate-notes)
+          [ -n "$prev" ] && args+=(--notes-start-tag "$prev")
+          gh release create "$TAG" "${args[@]}" \
+            out/joan-volte-recovery.zip out/joan-volte-uninstall.zip \
+            out/MD5SUMS out/SHA256SUMS
