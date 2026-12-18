@@ -20,4 +20,13 @@
         <permission name="android.permission.RECORD_AUDIO" />
         <permission name="android.permission.MODIFY_AUDIO_SETTINGS" />
     </privapp-permissions>
+    <!-- Exempt from Doze. In Doze the firewall drops traffic to and
+         from every app that is not on this list, in both directions, so
+         an incoming call's INVITE never reaches a socket that is open
+         and registered. The registration refresh got through only
+         because its alarm carries a short exemption of its own.
+         Measured on the V50, 2026-12-16: the package was absent from
+         "dumpsys deviceidle whitelist". AOSP lists its telephony and
+         IMS packages the same way. -->
+    <allow-in-power-save package="org.joan.ims" />
 </permissions>

@@ -33,6 +33,8 @@ public final class TestJoanSip {
         testCarrierCodecs();
         testKoreanCodecTable();
         testImpuLadder();
+        testCancel();
+        testReoffer();
         testKoreanUserAgent();
         testRegisterRedirect();
         testRegisterShape();
@@ -1481,6 +1483,100 @@ public final class TestJoanSip {
      * Which of a card's public identities an ordinary registration is
      * addressed to. The numbers are the fixtures' own, not anybody's.
      */
+    /** RFC 3261 s9.1: a CANCEL is defined by what it copies from the INVITE. */
+    private static void testCancel() {
+        String invite = "INVITE tel:114;phone-context=example.net SIP/2.0\r\n"
+                + "Via: SIP/2.0/UDP [2001:db8::1]:5062;branch=z9hG4bKabc123\r\n"
+                + "Max-Forwards: 70\r\n"
+                + "Route: <sip:[2001:db8::2]:5063;lr>\r\n"
+                + "Route: <sip:orig@scscf.example.net;lr>\r\n"
+                + "From: <sip:user@example.net>;tag=f1\r\n"
+                + "To: <tel:114;phone-context=example.net>\r\n"
+                + "Call-ID: cid-1\r\n"
+                + "CSeq: 7 INVITE\r\n"
+                + "Require: sec-agree\r\n"
+                + "Proxy-Require: sec-agree\r\n"
+                + "Security-Verify: ipsec-3gpp;alg=hmac-sha-1-96\r\n"
+                + "User-Agent: test-ua\r\n"
+                + "Contact: <sip:user@[2001:db8::1]:5062>\r\n"
+                + "Content-Type: application/sdp\r\n"
+                + "Content-Length: 4\r\n\r\nv=0\n";
+        String c = JoanSipBuilder.buildCancel(invite);
+        check(c != null, "cancel is built from an INVITE");
+        check(c.startsWith("CANCEL tel:114;phone-context=example.net SIP/2.0\r\n"),
+                "cancel keeps the request-uri");
+        check("SIP/2.0/UDP [2001:db8::1]:5062;branch=z9hG4bKabc123"
+                .equals(JoanSipBuilder.header(c, "Via")),
+                "cancel keeps the top via and its branch");
+        check(JoanSipBuilder.headers(c, "Via").size() == 1,
+                "cancel carries exactly one via");
+        check(JoanSipBuilder.headers(c, "Route").equals(
+                JoanSipBuilder.headers(invite, "Route")),
+                "cancel keeps every route in order");
+        check("<sip:user@example.net>;tag=f1".equals(
+                JoanSipBuilder.header(c, "From")), "cancel keeps from");
+        check("<tel:114;phone-context=example.net>".equals(
+                JoanSipBuilder.header(c, "To")), "cancel keeps to without a tag");
+        check("cid-1".equals(JoanSipBuilder.header(c, "Call-ID")),
+                "cancel keeps call-id");
+        check(JoanSipBuilder.cseqForMethod(c, "CANCEL") == 7,
+                "cancel keeps the cseq number and names its own method");
+        check("ipsec-3gpp;alg=hmac-sha-1-96".equals(
+                JoanSipBuilder.header(c, "Security-Verify")),
+                "cancel carries security-verify");
+        check(JoanSipBuilder.header(c, "Contact") == null
+                && JoanSipBuilder.header(c, "Content-Type") == null,
+                "cancel carries no contact and no body type");
+        check(c.endsWith("Content-Length: 0\r\n\r\n"), "cancel has no body");
+        check(JoanSipBuilder.buildCancel(null) == null
+                && JoanSipBuilder.buildCancel("BYE sip:x SIP/2.0\r\n\r\n") == null,
+                "cancel is refused for anything but an INVITE");
+    }
+
+    /** RFC 3264 s8: a later offer keeps the session id and raises the version. */
+    private static void testReoffer() {
+        String first = JoanSipBuilder.sdpHold("2001:db8::2", 40000, false);
+        long sess = JoanSipBuilder.originSess(first);
+        check(sess > 0, "origin session id is read from an offer");
+        check(JoanSipBuilder.originSess("v=0\r\ns=-\r\n") == 0
+                && JoanSipBuilder.originSess(null) == 0,
+                "origin session id is 0 when there is no o= line");
+        String m0 = null;
+        for (String l : first.split("\r\n")) {
+            if (l.startsWith("m=audio ")) {
+                m0 = l;
+            }
+        }
+        String[] mf = m0.split(" ");
+        int pt = Integer.parseInt(mf[3]);
+        String hold = JoanSipBuilder.sdpHold("2001:db8::2", 40000, true);
+        String r = JoanSipBuilder.reoffer(hold, 4242L, 2, pt, 0, false);
+        check(r.contains("\r\no=- 4242 2 IN IP6 2001:db8::2\r\n"),
+                "reoffer keeps the session id and carries the new version");
+        check(r.contains("\r\nm=audio 40000 RTP/AVP " + pt + "\r\n"),
+                "reoffer names only the payload type in use");
+        int maps = 0;
+        for (String l : r.split("\r\n")) {
+            if (l.startsWith("a=rtpmap:")) {
+                maps++;
+                check(l.startsWith("a=rtpmap:" + pt + " "),
+                        "reoffer keeps only that payload's rtpmap");
+            }
+        }
+        check(maps == 1, "reoffer has exactly one rtpmap");
+        check(!r.contains("a=rtcp-mux"), "reoffer drops rtcp-mux when not agreed");
+        check(r.endsWith("a=sendonly\r\n"), "reoffer keeps the direction");
+        check(r.contains("\r\nb=AS:") == hold.contains("\r\nb=AS:"),
+                "reoffer keeps the bandwidth lines");
+        String keep = JoanSipBuilder.reoffer(hold, 0, 1, -1, 0, true);
+        check(keep.equals(hold), "reoffer with nothing known changes nothing");
+        String unknown = JoanSipBuilder.reoffer(hold, 4242L, 3, 126, 0, true);
+        check(unknown.contains(m0),
+                "reoffer keeps the whole list for a payload it does not offer");
+        check(unknown.contains("o=- 4242 3 "),
+                "reoffer still fixes the origin then");
+    }
+
     private static void testImpuLadder() {
         System.out.println("== public identity ladder");
         final String home = "lte-lguplus.co.kr";

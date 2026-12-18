@@ -43,7 +43,8 @@ final class JoanAmrCodec {
 
     private final boolean wideband;
     private final MediaCodec encoder;
-    private final MediaCodec decoder;
+    /** Replaced by {@link #reopenDecoder()}; only the playback thread touches it. */
+    private volatile MediaCodec decoder;
     /*
      * One BufferInfo and one pts per DIRECTION. encode() runs on the
      * capture thread and decode() on the playback thread, so a single
@@ -414,6 +415,41 @@ final class JoanAmrCodec {
         } catch (Throwable t) {
             JoanTrace.note("amr decode " + t.getClass().getSimpleName());
             return -1;
+        }
+    }
+
+    /**
+     * Throw the decoder away and start a new one.
+     *
+     * <p>A MediaCodec that has thrown is finished: every later call throws
+     * IllegalStateException too. Measured on the V50, LG U+, 2026-12-15:
+     * the AMR-NB decoder threw on the first lost-frame marker it was fed,
+     * and the remaining 25 frames of real speech each failed against the
+     * same dead object, after which the downlink was given up. Nine
+     * calls to an announcement line went silent that way. The encoder is
+     * a separate object and is left alone.
+     *
+     * @return whether a working decoder is in place again
+     */
+    boolean reopenDecoder() {
+        MediaCodec old = decoder;
+        MediaCodec dec = null;
+        try {
+            String mime = wideband ? MIME_WB : MIME_NB;
+            dec = MediaCodec.createDecoderByType(mime);
+            dec.configure(MediaFormat.createAudioFormat(mime,
+                    wideband ? 16000 : 8000, 1), null, null, 0);
+            dec.start();
+            decoder = dec;
+            decPtsUs = 0;
+            releaseQuietly(old);
+            JoanTrace.note("amr decoder reopened wb=" + wideband);
+            return true;
+        } catch (Throwable t) {
+            releaseQuietly(dec);
+            JoanTrace.note("amr decoder reopen failed "
+                    + t.getClass().getSimpleName());
+            return false;
         }
     }
 

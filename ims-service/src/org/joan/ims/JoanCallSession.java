@@ -144,6 +144,13 @@ public class JoanCallSession extends ImsCallSessionImplBase {
                 return;
             }
             String resp = JoanSipUa.invite(uri, false, oir);
+            if (resp != null && resp.startsWith("ERR cancelled")) {
+                /* The user ended it; terminate() has already told the
+                 * framework so, and a start failure on top of that would
+                 * report a refusal that never happened. */
+                JoanTrace.lastDial("cancelled by user");
+                return;
+            }
             if (resp == null || !resp.startsWith("OK")) {
                 failStart(resp == null ? "invite failed" : resp);
                 return;
@@ -393,7 +400,13 @@ public class JoanCallSession extends ImsCallSessionImplBase {
             JoanMedia.stop();
         }
         final String id = sipCallId;
-        new Thread(() -> JoanSipUa.hangup(id), "joan-ims-hangup").start();
+        final boolean dialing = id == null && !incoming;
+        new Thread(() -> {
+            if (dialing && JoanSipUa.cancelDial()) {
+                return;
+            }
+            JoanSipUa.hangup(id);
+        }, "joan-ims-hangup").start();
     }
 
     private void watchRemoteHangup() {

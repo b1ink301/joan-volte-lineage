@@ -1011,8 +1011,47 @@ final class JoanSipUa {
      * ImsCallProfile, and the retries below carry it onto each fresh
      * dialog because a 420 or a 302 must not unmask a caller.
      */
+    /** An INVITE of ours is out and has no final answer yet. */
+    private static volatile boolean sDialing;
+    /** The user ended that call; the INVITE loop owes the network a CANCEL. */
+    private static volatile boolean sCancelWanted;
+
+    /**
+     * End a call that is still being set up.
+     *
+     * <p>Until this existed, hanging up before the far end answered sent
+     * nothing at all: {@link #hangup} needs a dialog, and there is none
+     * before the 200. The INVITE stayed alive in the network, the other
+     * phone went on ringing, and when it was answered this side ACKed and
+     * opened the microphone on a call its user had ended. Measured on
+     * the V50, LG U+, 2026-12-16: hung up three seconds into ringing,
+     * answered twelve seconds after that.
+     *
+     * @return whether there was a call being set up to end
+     */
+    static boolean cancelDial() {
+        if (!sDialing) {
+            return false;
+        }
+        sCancelWanted = true;
+        JoanTrace.note("app hangup while dialing; CANCEL owed");
+        return true;
+    }
+
     static String invite(String dest, boolean conferenceFocus,
                          boolean oirRestricted) {
+        sCancelWanted = false;
+        sDialing = true;
+        try {
+            return inviteLoop(dest, conferenceFocus, oirRestricted);
+        } finally {
+            sDialing = false;
+            sCancelWanted = false;
+        }
+    }
+
+    private static String inviteLoop(String dest, boolean conferenceFocus,
+                                     boolean oirRestricted) {
         if (!sReg) {
             return "ERR call before register";
         }
@@ -1093,7 +1132,37 @@ final class JoanSipUa {
         String fromHdr = "";
         String target = dest;
         String route = sServiceRoute;
+        /* The INVITE now outstanding, which a retry replaces. */
+        String liveInvite = msg;
+        boolean sawProvisional = false;
+        boolean cancelAnswered = false;
+        int cancelTx = 0;
+        long cancelAtMs = 0;
         while (System.currentTimeMillis() < deadline) {
+            /* RFC 3261 s9.1: no CANCEL before a provisional response --
+             * until then the next hop may not have the INVITE to cancel.
+             * Over UDP the CANCEL is ours to retransmit until answered. */
+            if (sCancelWanted && sawProvisional && !cancelAnswered
+                    && cancelTx < 4
+                    && System.currentTimeMillis() - cancelAtMs >= 1000) {
+                String cancel = JoanSipBuilder.buildCancel(liveInvite);
+                cancelAtMs = System.currentTimeMillis();
+                cancelTx++;
+                try {
+                    if (cancel == null) {
+                        throw new IllegalStateException("no cancel");
+                    }
+                    send(sSockC, sPcscf, sPcscfPortS,
+                            cancel.getBytes(StandardCharsets.US_ASCII));
+                    JoanTrace.note("app CANCEL sent try=" + cancelTx);
+                } catch (Exception e) {
+                    JoanTrace.note("app CANCEL send fail");
+                }
+                if (cancelTx == 1) {
+                    /* Timer F: the 487 follows within 64*T1 or not at all. */
+                    deadline = System.currentTimeMillis() + 32000;
+                }
+            }
             String rx = pollReply(wait, Math.min(400,
                     deadline - System.currentTimeMillis()));
             if (rx == null) {
@@ -1115,7 +1184,17 @@ final class JoanSipUa {
                     + (inviteWarn != null
                             ? " warn=\"" + inviteWarn + "\"" : ""));
             JoanSipBuilder.learnSessionId(dlg, rx);
+            if (JoanSipBuilder.cseqForMethod(rx, "CANCEL") >= 0) {
+                /* The answer to our CANCEL shares the INVITE's CSeq
+                 * number, and its 200 must not be read as the call
+                 * being answered. */
+                if (p.status >= 200) {
+                    cancelAnswered = true;
+                }
+                continue;
+            }
             if (p.status >= 100 && p.status < 200) {
+                sawProvisional = true;
                 if (headerRseq(rx) > 0) {
                     String prack = JoanSipBuilder.buildPrack(id, dlg, dest,
                             sServiceRoute, sSecVerify,
@@ -1142,6 +1221,25 @@ final class JoanSipUa {
                 String rr = JoanSipBuilder.header(rx, "Record-Route");
                 if (rr != null && !rr.isEmpty()) {
                     route = rr;
+                }
+                if (sCancelWanted) {
+                    /* Answered before the CANCEL took effect -- RFC 3261
+                     * s9.1 says what then: the call exists, so complete
+                     * it properly and end it with a BYE. */
+                    sendAck2xx(id, dlg, target, route, toHdr, fromHdr,
+                            wait.cseq);
+                    synchronized (LOCK) {
+                        sDlg = dlg;
+                        sTarget = target;
+                        sRoute = route;
+                        sToHdr = toHdr;
+                        sFromHdr = fromHdr;
+                        sCall = true;
+                    }
+                    clearInviteWait(wait);
+                    JoanTrace.note("app invite answered after hangup; BYE");
+                    hangup();
+                    return "ERR cancelled";
                 }
                 JoanSipBuilder.Media media = JoanSipBuilder.parseSdp(rx);
                 /* The answer names the codec that was actually selected.
@@ -1229,7 +1327,7 @@ final class JoanSipUa {
                 clearInviteWait(wait);
                 return "OK";
             }
-            if (p.status == 420 && secAgree) {
+            if (p.status == 420 && secAgree && !sCancelWanted) {
                 /* Bad Extension. Some proxy on the path did not understand
                  * an option tag; sec-agree is the only one we send, and it
                  * is hop-by-hop and should have been stripped by the
@@ -1261,6 +1359,8 @@ final class JoanSipUa {
                 try {
                     send(sSockC, sPcscf, sPcscfPortS,
                             retry.getBytes(StandardCharsets.US_ASCII));
+                    liveInvite = retry;
+                    sawProvisional = false;
                 } catch (Exception e) {
                     clearInviteWait(wait);
                     return "ERR invite send";
@@ -1268,7 +1368,7 @@ final class JoanSipUa {
                 deadline = System.currentTimeMillis() + 30000;
                 continue;
             }
-            if (p.status == 422 && !seRetried) {
+            if (p.status == 422 && !seRetried && !sCancelWanted) {
                 /* Session Interval Too Small, RFC 4028 s6. The core will
                  * not hold a session as short as we asked for and names
                  * the shortest it will. Retrying at that value is the
@@ -1315,6 +1415,8 @@ final class JoanSipUa {
                 try {
                     send(sSockC, sPcscf, sPcscfPortS,
                             retry422.getBytes(StandardCharsets.US_ASCII));
+                    liveInvite = retry422;
+                    sawProvisional = false;
                 } catch (Exception e) {
                     clearInviteWait(wait);
                     return "ERR invite send";
@@ -1322,7 +1424,8 @@ final class JoanSipUa {
                 deadline = System.currentTimeMillis() + 30000;
                 continue;
             }
-            if (p.status >= 300 && p.status < 400 && !seRedirected) {
+            if (p.status >= 300 && p.status < 400 && !seRedirected
+                    && !sCancelWanted) {
                 /* RFC 3261 s8.1.3.4: a redirect names where to go in
                  * Contact, and a UAC that treats it as a failure simply
                  * does not reach the callee. Cores use 302 for number
@@ -1362,6 +1465,8 @@ final class JoanSipUa {
                 try {
                     send(sSockC, sPcscf, sPcscfPortS,
                             redir.getBytes(StandardCharsets.US_ASCII));
+                    liveInvite = redir;
+                    sawProvisional = false;
                 } catch (Exception e) {
                     clearInviteWait(wait);
                     return "ERR invite send";
@@ -1380,6 +1485,11 @@ final class JoanSipUa {
                 sendAckNon2xx(id, dlg, finalTarget, finalRoute, finalTo,
                         finalFrom, wait.cseq, dlg.branch);
                 clearInviteWait(wait);
+                if (sCancelWanted) {
+                    /* 487 is the expected end; any other refusal ends
+                     * the same call the user already ended. */
+                    return "ERR cancelled";
+                }
                 if (p.status == 503) {
                     /* RFC 3261 s21.5.4: 503 is this server being
                      * unavailable, not the call being refused. Retry-After
@@ -1397,7 +1507,7 @@ final class JoanSipUa {
             }
         }
         clearInviteWait(wait);
-        return "ERR invite timeout";
+        return sCancelWanted ? "ERR cancelled" : "ERR invite timeout";
     }
 
     static void hangup() {
@@ -1580,6 +1690,7 @@ final class JoanSipUa {
             dlg.remoteTag = JoanSipBuilder.tagOf(
                     JoanSipBuilder.header(invite, "From"));
             dlg.remoteCseq = JoanSipBuilder.cseqForMethod(invite, "INVITE");
+            dlg.sdpSess = JoanSipBuilder.originSess(sdp);
             sDlg = dlg;
             sInvite200 = resp;
             String invTo = JoanSipBuilder.header(invite, "To");
@@ -2442,9 +2553,29 @@ final class JoanSipUa {
                 }
                 id = new JoanSipBuilder.Id(sId.impi, sPublicId,
                         sId.realm, sId.localIp, sId.viaPort, sId.contactPort, sId.imei);
+                String sdp = JoanSipBuilder.sdpHold(id.localIp, RTP_PORT, held);
+                if (JoanSipBuilder.holdSdp() != 0) {
+                    boolean live = dlg == sDlg;
+                    int pt = live ? sMediaPt
+                            : sParked != null && sParked.dlg == dlg
+                                    ? sParked.mediaPt : -1;
+                    int tePt = live ? sMediaTePt
+                            : sParked != null && sParked.dlg == dlg
+                                    ? sParked.mediaTePt : 0;
+                    boolean mux = live ? sMediaMux
+                            : sParked != null && sParked.dlg == dlg
+                                    && sParked.mux;
+                    if (dlg.sdpSess > 0) {
+                        dlg.sdpVer++;
+                    }
+                    sdp = JoanSipBuilder.reoffer(sdp, dlg.sdpSess, dlg.sdpVer,
+                            pt > 0 ? pt : -1, tePt, mux);
+                    JoanTrace.note("app reinvite offer pt=" + pt + " te_pt="
+                            + tePt + " mux=" + mux + " sdp_ver=" + dlg.sdpVer
+                            + " same_sess=" + (dlg.sdpSess > 0));
+                }
                 inv = JoanSipBuilder.buildReInvite(id, dlg, target, route,
-                        sSecVerify, toHdr, fromHdr,
-                        JoanSipBuilder.sdpHold(id.localIp, RTP_PORT, held));
+                        sSecVerify, toHdr, fromHdr, sdp);
             }
             result = driveReinvite(id, inv, dlg, target, route, toHdr, fromHdr, held);
             return result;

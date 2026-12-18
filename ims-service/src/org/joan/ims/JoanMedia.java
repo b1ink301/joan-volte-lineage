@@ -1149,8 +1149,22 @@ final class JoanMedia {
                          * AOSP does the same: onDataFrame(nullptr, 0,
                          * NO_DATA) and let the codec decide. */
                         sConcealed++;
+                        if (lostFrameRefused(amr.wideband())) {
+                            /* This decoder has already died on a lost-
+                             * frame marker once. Asking again would kill
+                             * it again, mid-call. */
+                            continue;
+                        }
                         int ll = JoanAmr.lostFrame(storage);
                         int cm = ll < 0 ? -1 : amr.decode(storage, ll, pcm);
+                        if (cm < 0) {
+                            /* It threw, and a decoder that has thrown
+                             * decodes nothing more. Replace it before the
+                             * next real frame arrives, and do not offer
+                             * this codec a lost frame again. */
+                            setLostFrameRefused(amr.wideband());
+                            amr.reopenDecoder();
+                        }
                         if (cm <= 0) {
                             if (!concealWarned) {
                                 concealWarned = true;
@@ -1196,6 +1210,13 @@ final class JoanMedia {
                         if (++decFails >= MAX_CODEC_FAILS) {
                             JoanTrace.note("media play: decoder failed "
                                     + decFails + " times; stopping downlink");
+                            break;
+                        }
+                        /* Once, early: if the object itself is dead, the
+                         * next 24 frames cannot fare better than this one. */
+                        if (decFails == 2 && !amr.reopenDecoder()) {
+                            JoanTrace.note("media play: no decoder;"
+                                    + " stopping downlink");
                             break;
                         }
                         continue;
@@ -1323,6 +1344,26 @@ final class JoanMedia {
                     + (sConcealed > 0 ? " concealed=" + sConcealed : "")
                     + (sRtpWrongPt > 0 ? " wrong_pt=" + sRtpWrongPt : "")
                     + (sDtmfRxSeen ? " dtmf_rx=yes" : ""));
+        }
+    }
+
+    /*
+     * Whether this ROM's decoder has thrown on a lost-frame marker, per
+     * codec. Kept for the life of the process: the answer belongs to the
+     * codec component, not to the call.
+     */
+    private static volatile boolean sLostRefusedNb;
+    private static volatile boolean sLostRefusedWb;
+
+    static boolean lostFrameRefused(boolean wideband) {
+        return wideband ? sLostRefusedWb : sLostRefusedNb;
+    }
+
+    static void setLostFrameRefused(boolean wideband) {
+        if (wideband) {
+            sLostRefusedWb = true;
+        } else {
+            sLostRefusedNb = true;
         }
     }
 

@@ -301,6 +301,79 @@ final class JoanDriver {
         return m;
     }
 
+    private static int sIdleStep;
+    /** Upper bound of a wait with nothing to register with. */
+    static final long IDLE_WAIT_MAX_MS = 15 * 60_000L;
+
+    /**
+     * How long to wait before looking again, with nothing to register
+     * with. {@code step} counts the waits since the last time there was.
+     *
+     * <p>Waiting for the IMS network: one minute twice, then doubling to
+     * fifteen. Switched off by the user (airplane mode, no SIM): fifteen
+     * from the start, since {@link #watchRadio} reports the change and
+     * this is only the net under it.
+     */
+    static long idleWaitMs(boolean quietIdle, int step) {
+        if (quietIdle) {
+            return IDLE_WAIT_MAX_MS;
+        }
+        long ms = WAIT_MS;
+        for (int i = 2; i <= step && ms < IDLE_WAIT_MAX_MS; i++) {
+            ms *= 2;
+        }
+        return Math.min(ms, IDLE_WAIT_MAX_MS);
+    }
+
+    private static boolean sRadioWatched;
+
+    /**
+     * Hear about airplane mode and SIM changes while the process lives.
+     *
+     * <p>The manifest lists AIRPLANE_MODE for {@link JoanBootReceiver},
+     * and it never arrives there: in two days of traces across a dozen
+     * toggles, not one "receiver android.intent.action.AIRPLANE_MODE"
+     * line. Android delivers that broadcast to receivers registered at
+     * run time only. Without it, leaving airplane mode was noticed by
+     * whatever wait happened to be running, whenever it ended.
+     */
+    private static synchronized void watchRadio(Context app) {
+        if (sRadioWatched) {
+            return;
+        }
+        try {
+            android.content.IntentFilter f = new android.content.IntentFilter();
+            f.addAction(android.content.Intent.ACTION_AIRPLANE_MODE_CHANGED);
+            f.addAction("android.intent.action.SIM_STATE_CHANGED");
+            f.addAction(SubscriptionManager.ACTION_DEFAULT_SUBSCRIPTION_CHANGED);
+            android.content.BroadcastReceiver r =
+                    new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, android.content.Intent i) {
+                    String a = i == null ? null : i.getAction();
+                    if (JoanSipUa.isRegistered()) {
+                        /* A loss reaches the driver through the network
+                         * callback; a healthy binding needs nothing. */
+                        return;
+                    }
+                    JoanTrace.note("radio change "
+                            + (a == null ? "null"
+                                    : a.substring(a.lastIndexOf('.') + 1)));
+                    poke("radio change");
+                }
+            };
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
+            } else {
+                app.registerReceiver(r, f);
+            }
+            sRadioWatched = true;
+        } catch (Throwable t) {
+            JoanTrace.note("radio watch unavailable "
+                    + t.getClass().getSimpleName());
+        }
+    }
+
     static void start(Context ctx) {
         JoanTrace.init(ctx.getApplicationContext());
         if (!STARTED.compareAndSet(false, true)) {
@@ -316,6 +389,7 @@ final class JoanDriver {
          * refresh, which can be half an hour out. */
         JoanVolteCarrierGate.watch(ctx.getApplicationContext());
         JoanWake.init(ctx.getApplicationContext());
+        watchRadio(ctx.getApplicationContext());
         JoanTrace.note("starting registration driver");
         Thread t = new Thread(() -> loop(ctx.getApplicationContext()),
                 "joan-ims-cycle");
@@ -368,14 +442,21 @@ final class JoanDriver {
                             + d.reason);
                     sRegisterBackoffMs = REG_RETRY_MIN_MS;
                 sRetryStep = 0;
-                    /* Nothing to register with yet, so nothing worth
-                     * waking the handset for: whatever changes that
-                     * arrives as a poke. */
-                    JoanWake.release();
-                    Thread.sleep(d.sleepMs);
+                    /* Nothing to register with yet. Whatever changes that
+                     * should arrive as a poke -- but this wait must not
+                     * depend on it. A plain sleep only counts time the
+                     * CPU is awake: measured on the V50, 2026-12-15, a
+                     * ten-minute sleep begun in airplane mode ended four
+                     * hours and twenty-four minutes later, long after
+                     * the radio was back, and the handset had no service
+                     * for all of it. So the wait is on the alarm clock,
+                     * and backs off so that a handset with no IMS to find
+                     * is not woken every minute all night. */
+                    sleepOnClock(app, idleWaitMs(d.quietIdle, sIdleStep++));
                     continue;
                 }
 
+                sIdleStep = 0;
                 Cycle c = d.cycle;
                 boolean refreshing = JoanSipUa.isRegistered();
                 if (refreshing) {
@@ -919,6 +1000,18 @@ final class JoanDriver {
             if (rel != JoanSipBuilder.invite100rel()) {
                 JoanSipBuilder.setInvite100rel(rel);
                 JoanTrace.note("invite 100rel=" + (rel ? "on" : "off"));
+            }
+            /* adb shell settings put global joan_hold_sdp 0|1 */
+            int holdSdp = 1;
+            try {
+                holdSdp = Settings.Global.getInt(
+                        app.getContentResolver(), "joan_hold_sdp", 1);
+            } catch (Throwable ignored) {
+                // default stands
+            }
+            if ((holdSdp == 0 ? 0 : 1) != JoanSipBuilder.holdSdp()) {
+                JoanSipBuilder.setHoldSdp(holdSdp);
+                JoanTrace.note("hold sdp=" + JoanSipBuilder.holdSdp());
             }
             int dialFormat = JoanSipBuilder.dialPolicy(mcc, dialOverride);
             if (dialFormat != JoanSipBuilder.dialFormat()) {

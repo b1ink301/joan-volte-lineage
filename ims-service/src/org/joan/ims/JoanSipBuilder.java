@@ -2903,6 +2903,13 @@ final class JoanSipBuilder {
          * are dialogs, but not communication sessions.
          */
         String sessionId;
+        /**
+         * The session id and version of the o= line in the last SDP we
+         * sent on this dialog. A later offer must keep the id and raise
+         * the version (RFC 3264 s8); 0 until an SDP has gone out.
+         */
+        long sdpSess;
+        int sdpVer = 1;
         /** The peer's UUID, once it has named one; null until then. */
         String sessionIdRemote;
         /**
@@ -3752,6 +3759,110 @@ final class JoanSipBuilder {
                 || DIR_SENDONLY.equals(ourDirection);
     }
 
+    /** The session id of an SDP's o= line, or 0 if it has none. */
+    static long originSess(String sdp) {
+        if (sdp == null) {
+            return 0;
+        }
+        int at = sdp.startsWith("o=") ? 0 : sdp.indexOf("\no=");
+        if (at < 0) {
+            return 0;
+        }
+        if (at > 0) {
+            at++;
+        }
+        int end = sdp.indexOf('\r', at);
+        String[] f = sdp.substring(at, end < 0 ? sdp.length() : end).split(" ");
+        try {
+            return f.length >= 3 ? Long.parseLong(f[1]) : 0;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Turn a first offer into the offer for a change to a running call.
+     *
+     * <p>Two things separate them. The o= line keeps the session id and
+     * raises the version -- RFC 3264 s8: "the origin line MUST be
+     * identical, except that the version MUST increment". A new id says
+     * this is another session. And the media line names what the call is
+     * using, not everything this handset could have used: the codec was
+     * settled by the first exchange, and offering the full list again
+     * asks the network to negotiate, and reserve for, a call that is
+     * already running.
+     *
+     * <p>Measured on the V50, LG U+, 2026-12-15 and -16: six hold
+     * re-INVITEs on three calls, each a full seven-payload offer under a
+     * fresh session id, each answered 488 within 200 ms.
+     *
+     * @param sess the dialog's session id, or 0 to leave o= alone
+     * @param pt the payload type in use, or a negative number to keep
+     *        the whole list; also kept whole if the offer does not name it
+     * @param tePt its telephone-event payload type, or 0 for none
+     * @param mux whether RTCP multiplexing was agreed
+     */
+    static String reoffer(String offer, long sess, int ver, int pt, int tePt,
+                          boolean mux) {
+        if (offer == null) {
+            return null;
+        }
+        boolean narrow = pt >= 0 && offer.contains("a=rtpmap:" + pt + " ");
+        boolean te = narrow && tePt > 0
+                && offer.contains("a=rtpmap:" + tePt + " ");
+        StringBuilder b = new StringBuilder(offer.length());
+        for (String line : offer.split("\r\n")) {
+            if (line.startsWith("o=") && sess > 0) {
+                String[] f = line.split(" ");
+                if (f.length >= 6) {
+                    f[1] = Long.toString(sess);
+                    f[2] = Integer.toString(ver);
+                    line = String.join(" ", f);
+                }
+            } else if (narrow && line.startsWith("m=audio ")) {
+                String[] f = line.split(" ");
+                if (f.length >= 4) {
+                    line = f[0] + " " + f[1] + " " + f[2] + " " + pt
+                            + (te ? " " + tePt : "");
+                }
+            } else if (narrow && (line.startsWith("a=rtpmap:")
+                    || line.startsWith("a=fmtp:"))) {
+                int c = line.indexOf(':');
+                int sp = line.indexOf(' ', c);
+                int n;
+                try {
+                    n = Integer.parseInt(line.substring(c + 1,
+                            sp < 0 ? line.length() : sp));
+                } catch (NumberFormatException e) {
+                    n = -1;
+                }
+                if (n != pt && !(te && n == tePt)) {
+                    continue;
+                }
+            } else if (!mux && line.equals("a=rtcp-mux")) {
+                continue;
+            }
+            b.append(line).append("\r\n");
+        }
+        return b.toString();
+    }
+
+    /**
+     * How much of the offer a hold or resume repeats.
+     * <pre>adb shell settings put global joan_hold_sdp 0|1</pre>
+     * 1 (default): the codec in use, same session id. 0: the first offer
+     * again, as before.
+     */
+    private static volatile int sHoldSdp = 1;
+
+    static void setHoldSdp(int v) {
+        sHoldSdp = v == 0 ? 0 : 1;
+    }
+
+    static int holdSdp() {
+        return sHoldSdp;
+    }
+
     /** Hold is a=sendonly (RFC 3264). Resume is a=sendrecv. */
     static String sdpHold(String ip, int rtpPort, boolean held) {
         return sdpMedia(ip, rtpPort, held ? "sendonly" : "sendrecv");
@@ -4097,6 +4208,8 @@ final class JoanSipBuilder {
         dlg.sessionId = sSendSessionId ? sessionIdFor(dlg.callId) : null;
         dlg.sessionIdRemote = null;
         String sdp = sdpOffer(id.localIp, rtpPort);
+        dlg.sdpSess = originSess(sdp);
+        dlg.sdpVer = 1;
         String contactUser = contactUser(aor);
         if (pani == null || pani.isEmpty()) {
             pani = "3GPP-E-UTRAN-FDD";
@@ -4185,6 +4298,60 @@ final class JoanSipBuilder {
      * ACK a 2xx to INVITE. RFC 3261 §13.2.2.4 makes this a new in-dialog
      * request: it keeps the INVITE CSeq but gets a fresh Via branch.
      */
+    /**
+     * The CANCEL for an INVITE we sent, built from that INVITE's own text.
+     *
+     * <p>RFC 3261 s9.1 defines a CANCEL by what it copies: the
+     * Request-URI, Call-ID, To, From and the numeric part of CSeq must be
+     * identical to the request being cancelled, it carries that
+     * request's single top Via -- same branch, which is how the proxy
+     * matches the two -- and its Route headers. Copying from the bytes
+     * that went out is the one way to keep all of that true across the
+     * 420, 422 and 3xx retries, each of which sends a different INVITE.
+     * The sec-agree headers travel with every request on a protected
+     * association (TS 33.203 s7.2), so they are copied as well.
+     *
+     * @return the request, or null if {@code invite} is not an INVITE
+     */
+    static String buildCancel(String invite) {
+        if (invite == null || !invite.startsWith("INVITE ")) {
+            return null;
+        }
+        int eol = invite.indexOf("\r\n");
+        if (eol < 0) {
+            return null;
+        }
+        String via = header(invite, "Via");
+        String from = header(invite, "From");
+        String to = header(invite, "To");
+        String callId = header(invite, "Call-ID");
+        int cseq = cseqForMethod(invite, "INVITE");
+        if (via == null || from == null || to == null || callId == null
+                || cseq < 0) {
+            return null;
+        }
+        StringBuilder b = new StringBuilder(512);
+        b.append("CANCEL ").append(invite, 7, eol).append("\r\n");
+        b.append("Via: ").append(via).append("\r\n");
+        b.append("Max-Forwards: 70\r\n");
+        for (String r : headers(invite, "Route")) {
+            b.append("Route: ").append(r).append("\r\n");
+        }
+        b.append("From: ").append(from).append("\r\n");
+        b.append("To: ").append(to).append("\r\n");
+        b.append("Call-ID: ").append(callId).append("\r\n");
+        b.append("CSeq: ").append(cseq).append(" CANCEL\r\n");
+        for (String name : new String[] {
+                "Require", "Proxy-Require", "Security-Verify",
+                "User-Agent" }) {
+            for (String v : headers(invite, name)) {
+                b.append(name).append(": ").append(v).append("\r\n");
+            }
+        }
+        b.append("Content-Length: 0\r\n\r\n");
+        return b.toString();
+    }
+
     static String buildAck2xx(Id id, Dialog dlg, String target, String route,
                               String secVerify, String toHdr, String fromHdr,
                               int inviteCseq) {
@@ -4451,7 +4618,12 @@ final class JoanSipBuilder {
         String extra = "Contact: <sip:" + contactUser(aorOf(id.impu != null
                 && !id.impu.isEmpty() ? id.impu : id.impi))
                 + "@" + bracket(id.localIp) + ":" + id.contactPort + ">\r\n"
-                + "Allow: " + allow() + "\r\n";
+                + "Allow: " + allow() + "\r\n"
+                /* The first INVITE says who is asking and that the
+                 * session is timed; a re-INVITE that says neither reads
+                 * as coming from a different kind of client. */
+                + "User-Agent: " + userAgent() + "\r\n"
+                + "Supported: timer\r\n";
         return inDialog("INVITE", id, dlg, target, route, secVerify,
                 toHdr, fromHdr, dlg.cseq, extra, sdp, null);
     }
